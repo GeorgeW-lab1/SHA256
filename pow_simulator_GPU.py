@@ -362,7 +362,7 @@ def main():
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--k", type=int, default=12, help="leading zero bits for pow part")
     ap.add_argument("--eps", type=float, default=1e-7, help="per-gate fault prob")
-    ap.add_argument("--scale", type=int, default=65535,
+    ap.add_argument("--scale", type=int, default=4096,
                     help="duplicate the work function N times (default 1)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--batch-elems", type=int, default=1 << 20,

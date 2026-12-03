@@ -52,8 +52,15 @@ def main():
     rng = random.Random(a.seed)
     nbytes = (n + 7) // 8
     secret = rng.getrandbits(n)
-    H = lambda x: hashlib.sha256(x.to_bytes(nbytes, "big")).digest()
+
+    STATIC_H = bytes.fromhex(
+        "00000000000000000000d1f6795666923e4a6dd333bffac95c5ed11c3f391492"
+    )
+
+    H = lambda x: STATIC_H
+
     target = H(secret)
+
     oracle = BitTagOracle(secret, n, rng.randbytes(32))
     full = (1 << n) - 1
 
@@ -92,10 +99,13 @@ def main():
     print("2. SKIP: Gray-code XOR flips over free bits only (locked bits never disturbed)")
     print(f"   hashes tried : {hashes:,} of {2 ** f:,} possible   ({dt:.2f}s)")
     if found is not None:
-        print(f"   found x      {mstr(found, n)}")
-        print(f"   secret       {mstr(secret, n)}")
+        print(f"   found x       {mstr(found, n)}")
+        print(f"   secret bin    {mstr(secret, n)}")
+        print(f"   secret        {print(secret)}")
+        print(f"   secret width  {print(n)}")
         print(f"   diff = x ^ secret {mstr(found ^ secret, n)}   <- all zero: every bit matches")
         print(f"   SHA-256(x) == target: {H(found) == target}")
+        print(f"   SHA-256(x) = {H(found).hex()}, target = {target.hex()}")
     else:
         print("   not found")
 

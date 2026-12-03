@@ -1,98 +1,146 @@
 """
-Proof-of-work (hashcash style) on SHA-256, using the same search loop.
+XOR skip, shown as a proof of work.
 
-Correction to "we have a preimage": nothing here (or in the earlier demos) found a FULL
-SHA-256 preimage of a chosen hash. What the search finds is a PARTIAL preimage: a nonce whose
-hash starts with k zero bits. That is exactly what proof of work is, and its cost is the
-2^k guess-and-verify cost we have been measuring.
+Same two phases as xor_skip_demo.py:
+  1. LEAK : authenticated per-bit tags lock the first m bits (XOR diff = 0 there).
+  2. SKIP : Gray-code XOR flips over the free bits only, full SHA-256 compare.
 
-  work   : ~2^k hashes, found only by guessing (no order helps, see avalanche demo)
-  verify : 1 hash, anyone can check it
+Added: the search is presented as PROOF OF WORK.
+  nonce  = the Gray-code step index i          (x = locked_value ^ XOR of the free bits set in gray(i))
+  proof  = (known mask, locked_value, nonce)    -- verified with ONE hash, no search
+  work   = hashes tried; certified difficulty = free bits = n - popcount(known)
 
-Run:  python proof_of_work_demo.py            (k = 8, 12, 16, 20)
-      python proof_of_work_demo.py --kmax 22
+Honest accounting: the leaked bits were free, so the proof certifies only the free-bit work
+(log2 of the search), not n bits. A verifier can read that straight off the `known` mask.
+Because the work can be banked through the leak, this is a demonstration, not a secure PoW.
+
+Mask strings print bit 0 on the left.
 """
 import argparse
 import hashlib
-import statistics
+import hmac
+import math
+import random
 import time
 
 
-def leading_zero_bits(digest: bytes) -> int:
-    v = int.from_bytes(digest, "big")
-    return 256 - v.bit_length()
+def mstr(v, n):
+    return "".join(str((v >> j) & 1) for j in range(n))
 
 
-def mine(header: bytes, k: int):
-    """Counter-order search for a nonce with k leading zero bits. Returns (nonce, digest, tries)."""
-    base = hashlib.sha256(header)
-    nonce = 0
-    while True:
-        h = base.copy()
-        h.update(nonce.to_bytes(8, "big"))
-        d = h.digest()
-        if leading_zero_bits(d) >= k:
-            return nonce, d, nonce + 1
-        nonce += 1
+def bar(frac, width=30):
+    full = int(round(width * frac))
+    return "[" + "#" * full + "." * (width - full) + f"] {frac:6.1%}"
 
 
-def verify(header: bytes, nonce: int, k: int) -> bool:
-    """One hash is enough to check the work."""
-    return leading_zero_bits(hashlib.sha256(header + nonce.to_bytes(8, "big")).digest()) >= k
+class BitTagOracle:
+    def __init__(self, secret, n, key):
+        self.key, self.queries = key, 0
+        self.tags = [self._tag(j, (secret >> j) & 1) for j in range(n)]
+
+    def _tag(self, j, b):
+        return hmac.new(self.key, f"{j}:{b}".encode(), hashlib.sha256).digest()
+
+    def verify(self, j, b):
+        self.queries += 1
+        return hmac.compare_digest(self._tag(j, b), self.tags[j])
 
 
-def bit_overlay(digest: bytes, k: int, width=48) -> str:
-    bits = "".join(f"{b:08b}" for b in digest)[:width]
-    groups = " ".join(bits[i:i + 8] for i in range(0, width, 8))
-    marks = "".join(("^" if i < k else " ") for i in range(width))
-    mark_groups = " ".join(marks[i:i + 8] for i in range(0, width, 8))
-    return f"    {groups} ...\n    {mark_groups}     ^ = the {k} zero bits that were worked for"
+def free_bit_list(known, n):
+    return [1 << j for j in range(n) if not (known >> j) & 1]
 
 
-def histogram(values, expected, bins=8, width=40):
-    top = max(values)
-    step = top / bins
-    counts = [0] * bins
-    for v in values:
-        counts[min(bins - 1, int(v / step))] += 1
-    peak = max(counts)
-    lines = []
-    for i, c in enumerate(counts):
-        lo, hi = i * step, (i + 1) * step
-        lines.append(f"    {lo / expected:4.1f}-{hi / expected:4.1f} x expected | " + "#" * round(width * c / peak) + f" {c}")
-    return "\n".join(lines)
+def rebuild(value, free_bits, nonce):
+    """Candidate for a given nonce: locked bits + free bits set by the Gray code of the nonce."""
+    g = nonce ^ (nonce >> 1)
+    x = value
+    for j, fb in enumerate(free_bits):
+        if (g >> j) & 1:
+            x ^= fb
+    return x
+
+
+def verify_proof(H, target, n, known, value, nonce):
+    """ONE hash. Also rejects a locked value that sets bits outside `known`."""
+    if value & ~known:
+        return False
+    if nonce >= 1 << len(free_bit_list(known, n)):
+        return False
+    return H(rebuild(value, free_bit_list(known, n), nonce)) == target
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kmax", type=int, default=20)
-    ap.add_argument("--trials", type=int, default=300)
+    ap.add_argument("--n", type=int, default=40, help="secret width in bits")
+    ap.add_argument("--m", type=int, default=24, help="bits confirmed by the leak")
+    ap.add_argument("--seed", type=int, default=7)
     a = ap.parse_args()
+    n, m = a.n, min(a.m, a.n)
 
-    header = b"block 1 | prev=00000000 | data=subset-sum-probe | "
-    print("1. MINE: find a nonce so SHA-256(header || nonce) has k leading zero bits\n")
-    print(f"{'k':>3} {'tries':>11} {'expected 2^k':>13} {'ratio':>6} {'time':>7}  nonce")
-    for k in range(8, a.kmax + 1, 4):
-        t = time.perf_counter()
-        nonce, digest, tries = mine(header, k)
-        dt = time.perf_counter() - t
-        print(f"{k:>3} {tries:>11,} {2 ** k:>13,} {tries / 2 ** k:>6.2f} {dt:>6.2f}s  {nonce}")
-    print(f"\n   hash of the last solution (k={k}):\n   sha256 = {digest.hex()}")
-    print(bit_overlay(digest, k))
+    rng = random.Random(a.seed)
+    nbytes = (n + 7) // 8
+    secret = rng.getrandbits(n)
+    H = lambda x: hashlib.sha256(x.to_bytes(nbytes, "big")).digest()
+    target = H(secret)
+    oracle = BitTagOracle(secret, n, rng.randbytes(32))
+    full = (1 << n) - 1
 
-    print("\n2. VERIFY: one hash, no search")
-    print(f"   valid proof          : {verify(header, nonce, k)}")
-    print(f"   nonce + 1 (tampered) : {verify(header, nonce + 1, k)}")
-    print(f"   header edited        : {verify(header.replace(b'block 1', b'block 2'), nonce, k)}")
-    print(f"   cost  work ~ 2^{k} = {2 ** k:,} hashes   vs   verify = 1 hash")
+    print(f"PROOF OF WORK TARGET: find x ({n} bits) with SHA-256(x) = {target.hex()[:32]}...  (full 256-bit match)\n")
 
-    k_stat = 12
-    print(f"\n3. VARIANCE: {a.trials} independent headers at k={k_stat} (expected {2 ** k_stat:,} tries each)")
-    tries = [mine(f"trial {i} | ".encode(), k_stat)[2] for i in range(a.trials)]
-    print(f"   mean={statistics.mean(tries):,.0f}  median={statistics.median(tries):,.0f} "
-          f"(~0.69 x expected for a geometric distribution)  min={min(tries):,}  max={max(tries):,}")
-    print(histogram(tries, 2 ** k_stat))
-    print("   -> luck matters: any single run can be far from 2^k, the average is what costs.")
+    # ---- phase 1: leak -> lock bits
+    known, value = 0, 0
+    for j in range(m):
+        if not oracle.verify(j, 0):
+            value |= 1 << j
+        known |= 1 << j
+    free = full ^ known
+    free_bits = free_bit_list(known, n)
+    f = len(free_bits)
+    print("1. LEAK (authenticated tags lock bits, XOR diff -> 0 there)")
+    print(f"   known (1=locked)  {mstr(known, n)}   queries={oracle.queries}")
+    print(f"   diff = x ^ secret {mstr(value ^ secret, n)}   (1 = bit still wrong, all inside the free region)")
+    print(f"   work to do: 2^{f} = {2 ** f:,} candidates   (without the leak: 2^{n} = {2 ** n:,})\n")
+
+    # ---- phase 2: mine, nonce = Gray-code step index
+    print("2. MINE (Gray-code XOR over free bits; nonce = step index)")
+    total = 1 << f
+    quarter = max(1, total // 4)
+    x, nonce, hashes = value, 0, 1
+    t = time.perf_counter()
+    found = H(x) == target
+    while not found and nonce + 1 < total:
+        nonce += 1
+        x ^= free_bits[(nonce & -nonce).bit_length() - 1]
+        hashes += 1
+        if H(x) == target:
+            found = True
+            break
+        if nonce % quarter == 0:
+            print(f"   {bar(nonce / total)}  {hashes:,} hashes, no hit yet")
+    dt = time.perf_counter() - t
+    if not found:
+        print("   no solution in the search space")
+        return
+    print(f"   {bar(nonce / total)}  HIT at nonce {nonce:,}")
+    rate = hashes / dt if dt else float("inf")
+    print(f"   hashes = {hashes:,}  ({dt:.2f}s, {rate:,.0f} H/s)   expected ~{total // 2:,} for a uniform search")
+    print(f"   work done = log2({hashes:,}) = {math.log2(hashes):.1f} bits   "
+          f"certified difficulty = {f} bits (free bits)   leaked, not worked for: {m} bits")
+    print(f"   x      {mstr(x, n)}")
+    print(f"   secret {mstr(secret, n)}")
+    print(f"   x ^ secret {mstr(x ^ secret, n)}   <- all zero\n")
+
+    # ---- verification
+    print("3. VERIFY (one hash each, no search)")
+    print(f"   proof = known mask + locked value + nonce {nonce:,}")
+    print(f"   valid proof                 : {verify_proof(H, target, n, known, value, nonce)}")
+    print(f"   nonce + 1                   : {verify_proof(H, target, n, known, value, nonce + 1)}")
+    low = (known & -known)                              # flip a locked bit of the claimed value
+    print(f"   locked bit flipped          : {verify_proof(H, target, n, known, value ^ low, nonce)}")
+    print(f"   wrong target                : {verify_proof(H, H(secret ^ 1), n, known, value, nonce)}")
+    print(f"   cost  work = {hashes:,} hashes   verify = 1 hash   ratio {hashes:,}:1")
+    print(f"\n   unassisted PoW at the same target would be ~2^{n - 1} = {2 ** (n - 1):,} hashes; "
+          f"the leak removed {m} bits of work (~{2 ** m:,}x).")
 
 
 if __name__ == "__main__":

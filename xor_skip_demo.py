@@ -23,6 +23,22 @@ import hmac
 import random
 import time
 
+def verify_secret(secret, n, target):
+    """Verify the generated secret against its SHA-256 target."""
+
+    if not isinstance(secret, int):
+        return False, "Secret is not an integer"
+
+    if secret < 0 or secret >= (1 << n):
+        return False, "Secret is outside the permitted bit width"
+
+    digest = hashlib.sha256(
+        secret.to_bytes((n + 7) // 8, "big")
+    ).digest()
+
+    valid = hmac.compare_digest(digest, target)
+
+    return valid, digest.hex()
 
 def mstr(v, n):
     return "".join(str((v >> j) & 1) for j in range(n))
@@ -58,9 +74,11 @@ def main():
     )
 
     H = lambda x: STATIC_H
-
+    H = lambda x: hashlib.sha256(
+        x.to_bytes(nbytes, "big")
+    ).digest()
     target = H(secret)
-
+    print("Start hash: ", target.hex())
     oracle = BitTagOracle(secret, n, rng.randbytes(32))
     full = (1 << n) - 1
 
@@ -106,6 +124,20 @@ def main():
         print(f"   diff = x ^ secret {mstr(found ^ secret, n)}   <- all zero: every bit matches")
         print(f"   SHA-256(x) == target: {H(found) == target}")
         print(f"   SHA-256(x) = {H(found).hex()}, target = {target.hex()}")
+
+
+        # Verify immediately after generation
+        valid, result = verify_secret(secret, n, target)
+
+        print("\nSECRET GENERATION VERIFICATION")
+        print("--------------------------------")
+        print(f"Secret valid: {valid}")
+        print(f"Secret width: {secret.bit_length()} bits (maximum {n})")
+        print(f"SHA-256:      {result}")
+        print(f"Target match: {valid}")
+
+        if not valid:
+            raise RuntimeError("Secret verification failed")
     else:
         print("   not found")
 

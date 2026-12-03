@@ -43,6 +43,15 @@ def verify_secret(secret, n, target):
 def mstr(v, n):
     return "".join(str((v >> j) & 1) for j in range(n))
 
+def binary_to_ascii(value, n):
+    """Convert an integer secret into its byte representation and ASCII."""
+    nbytes = (n + 7) // 8
+    raw = value.to_bytes(nbytes, "big")
+
+    # Decode printable ASCII; preserve invalid bytes visibly.
+    decoded = raw.decode("ascii", errors="replace")
+
+    return raw, decoded
 
 class BitTagOracle:
     def __init__(self, secret, n, key):
@@ -78,7 +87,7 @@ def main():
         x.to_bytes(nbytes, "big")
     ).digest()
     target = H(secret)
-    print("Start hash: ", target.hex())
+    print(target.hex())
     oracle = BitTagOracle(secret, n, rng.randbytes(32))
     full = (1 << n) - 1
 
@@ -133,6 +142,36 @@ def main():
         print("--------------------------------")
         print(f"Secret valid: {valid}")
         print(f"Secret width: {secret.bit_length()} bits (maximum {n})")
+        print(f"SHA-256:      {result}")
+        print(f"Target match: {valid}")
+
+        if not valid:
+            raise RuntimeError("Secret verification failed")
+        print(f"   found x       {mstr(found, n)}")
+        print(f"   secret bin    {mstr(secret, n)}")
+        print(f"   secret        {secret}")
+        print(f"   secret width  {n}")
+
+        print(f"   diff = x ^ secret {mstr(found ^ secret, n)}")
+        print(f"   SHA-256(x) == target: {H(found) == target}")
+
+        # Binary integer -> bytes -> ASCII
+        raw, ascii_text = binary_to_ascii(found, n)
+
+        print("\nBINARY TO ASCII CONVERSION")
+        print("--------------------------------")
+        print(f"Binary:       {mstr(found, n)}")
+        print(f"Hexadecimal:  {raw.hex()}")
+        print(f"Bytes:        {raw}")
+        print(f"ASCII:        {ascii_text!r}")
+
+        # Verify immediately after generation
+        valid, result = verify_secret(found, n, target)
+
+        print("\nSECRET GENERATION VERIFICATION")
+        print("--------------------------------")
+        print(f"Secret valid: {valid}")
+        print(f"Secret width: {found.bit_length()} bits (maximum {n})")
         print(f"SHA-256:      {result}")
         print(f"Target match: {valid}")
 

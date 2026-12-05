@@ -34,15 +34,38 @@ Backends for running the X-gate walk (memory is for the simulator state)
   mps          Qiskit Aer matrix-product-state simulator (CPU).  A basis
                state is a product state (bond dimension 1), so memory is
                O(n).  Real Qiskit circuits up to n = 256 qubits.
+  ibm          REAL IBM QUANTUM HARDWARE (or a local noisy fake of it) through
+               qiskit-ibm-runtime's SamplerV2.  Needs an IBM account; see
+               "IBM backend" below.  n <= the device's qubit count.
   basis        applies the same X gates to the basis-state integer.  Exact for
                X-only circuits.  It is a classical emulation, not Qiskit.
-  auto         statevector if n <= 12 and Qiskit is installed, else stabilizer
+  auto         (never picks ibm) statevector if n <= 12 and Qiskit is installed, else stabilizer
                if Aer is installed, else basis.
 
 GPU note
   The circuit is X gates on a basis state, so the GPU has nothing to speed up:
   expect the aer backend to be SLOWER than basis.  The SHA-256 hashing runs on
   the CPU either way and is the real bottleneck.
+
+IBM backend
+  The same circuit, run on a device.  Each job covers --ibm-chunk walk steps:
+  prepare the planned register, then one X and one whole-register
+  measurement per step (mid-circuit), repeated for --ibm-shots shots.  The
+  register read at each step is the per-bit MAJORITY over the shots, which
+  absorbs readout noise.  Each job is re-prepared from the PLANNED register
+  (what the X gates should have produced), so hardware errors cannot drift
+  the walk; the value that gets hashed is always the value read from the
+  device.  The run reports how many steps the device read differently from
+  the ideal register.  Real devices are noisy, so a win can be missed.
+  Setup (once):  pip install qiskit-ibm-runtime
+                 python -c "from qiskit_ibm_runtime import QiskitRuntimeService as S; \\
+                   S.save_account(channel='ibm_quantum_platform', token='<API key>', \\
+                   instance='<CRN or name>')"
+  or set QISKIT_IBM_TOKEN (and QISKIT_IBM_INSTANCE).  Without --ibm-backend
+  the least busy real device with enough qubits is used.  Hardware costs
+  queue time and runtime, so the default budget there is 256 hashes.
+  --ibm-fake FakeSherbrooke etc. runs a local noisy simulation of a device
+  (no account, no network; only small n, it is simulated by Aer).
 
 Memory
   Everything except the simulator state is O(1) or O(n): the walk, the row
@@ -69,6 +92,10 @@ Usage
   python toy_quantum_gray_walk.py --n 128 --pow 12 --m 116 --backend mps
   python toy_quantum_gray_walk.py --n 32 --target 0000...
   python toy_quantum_gray_walk.py --backend aer --device GPU --n 20 --pow 8 --m 8
+  python toy_quantum_gray_walk.py --backend ibm --n 20 --pow 4 --m 16
+  python toy_quantum_gray_walk.py --backend ibm --ibm-backend ibm_brisbane \\
+         --n 100 --pow 6 --m 94 --ibm-shots 256
+  python toy_quantum_gray_walk.py --backend ibm --ibm-fake FakeManilaV2 --n 5 --m 1
   python toy_quantum_gray_walk.py --selftest
 Optional: pip install qiskit                 (statevector backend)
           pip install qiskit qiskit-aer      (aer, stabilizer, mps backends)
@@ -81,6 +108,7 @@ import hashlib
 import hmac
 import itertools
 import math
+import os
 import random
 import sys
 import time
@@ -94,6 +122,16 @@ PLANT_ENUMERATE_MAX_N = 16         # referee counts winners exactly up to here
 PLANT_SAMPLE_BUDGET = 1 << 20      # above that it samples this many nonces
 DEFAULT_BUDGET = 1 << 22           # hashes before the solver stops
 CIRCUIT_BUILD_MAX_STEPS = 1 << 14  # larger walks: report gate counts only
+
+IBM_DEFAULT_BUDGET = 256           # hashes on IBM when --budget is not given
+IBM_DEFAULT_SHOTS = 128            # shots per job; per-bit majority vote
+IBM_DEFAULT_CHUNK = 16             # walk steps per job (limits circuit depth)
+
+# Set by main() / tests; read by the ibm backend.
+IBM = {"name": None, "fake": None, "instance": None,
+       "shots": IBM_DEFAULT_SHOTS, "chunk": IBM_DEFAULT_CHUNK}
+IBM_STATS = {"steps": 0, "misread": 0, "jobs": [], "device": None}
+_IBM_CACHE = {}
 
 # backend name -> Aer simulation method
 AER_METHODS = {"aer": "statevector",
@@ -393,9 +431,114 @@ def aer_walk(n, m, known, device="GPU", method="statevector"):
             yield state, q
 
 
+def have_ibm():
+    try:
+        import qiskit_ibm_runtime  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def get_ibm_backend(n):
+    """Return (backend, sampler, pass_manager) for the configured IBM device."""
+    key = (IBM["name"], IBM["fake"], IBM["instance"])
+    if key not in _IBM_CACHE:
+        if not have_ibm():
+            raise RuntimeError("qiskit-ibm-runtime is not installed: "
+                               "pip install qiskit-ibm-runtime")
+        from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+        from qiskit_ibm_runtime import SamplerV2
+        if IBM["fake"]:
+            from qiskit_ibm_runtime import fake_provider
+            cls = getattr(fake_provider, IBM["fake"], None)
+            if cls is None:
+                raise RuntimeError(f"unknown fake backend {IBM['fake']!r}; try "
+                                   "FakeManilaV2, FakeSherbrooke, FakeTorino")
+            if not have_aer():
+                raise RuntimeError("fake backends need qiskit-aer")
+            backend = cls()
+        else:
+            from qiskit_ibm_runtime import QiskitRuntimeService
+            try:
+                service = (QiskitRuntimeService(instance=IBM["instance"])
+                           if IBM["instance"] else QiskitRuntimeService())
+            except Exception as e:                   # no saved account, bad token
+                raise RuntimeError(f"could not open an IBM account: {e}. Save one "
+                                   "with QiskitRuntimeService.save_account(...) or "
+                                   "set QISKIT_IBM_TOKEN") from e
+            try:
+                backend = (service.backend(IBM["name"]) if IBM["name"] else
+                           service.least_busy(operational=True, simulator=False,
+                                              min_num_qubits=n))
+            except Exception as e:
+                raise RuntimeError(f"no usable IBM backend: {e}") from e
+        _IBM_CACHE[key] = (backend, SamplerV2(mode=backend),
+                           generate_preset_pass_manager(optimization_level=0,
+                                                        backend=backend))
+    backend = _IBM_CACHE[key][0]
+    if backend.num_qubits < n:
+        raise RuntimeError(f"{backend.name} has {backend.num_qubits} qubits, "
+                           f"need n={n}")
+    IBM_STATS["device"] = backend.name
+    return _IBM_CACHE[key]
+
+
+def ibm_walk(n, m, known):
+    """
+    The X-gate walk on an IBM device.  Per job: prepare the planned register,
+    then for each step apply X and measure all n qubits into that step's slice
+    of one classical register.  The read value of a step is the per-bit
+    majority over the shots.  Jobs are prepared from the planned register, not
+    from what was read, so noise does not accumulate across jobs.
+    """
+    import numpy as np
+    from qiskit import ClassicalRegister, QuantumCircuit
+
+    _, sampler, pm = get_ibm_backend(n)
+    shots = max(1, IBM["shots"])
+    chunk_len = max(1, min(IBM["chunk"], AER_CHUNK_CLBITS // n))
+    planned = known
+    yield known, None                  # leak step: the prepare-only register
+    flips = walk_flips(n, m)
+    first = True
+    while True:
+        chunk = list(itertools.islice(flips, chunk_len))
+        if not chunk and not first:
+            return
+        first = False
+        creg = ClassicalRegister(n * max(1, len(chunk)), "c")
+        qc = QuantumCircuit(n)
+        qc.add_register(creg)
+        for b in range(n):
+            if (planned >> b) & 1:
+                qc.x(b)
+        qc.barrier()
+        for i, q in enumerate(chunk):
+            qc.x(q)
+            qc.measure(list(range(n)), creg[i * n:(i + 1) * n])
+        if not chunk:
+            return
+        job = sampler.run([pm.run(qc)], shots=shots)
+        IBM_STATS["jobs"].append(job.job_id() if hasattr(job, "job_id") else "?")
+        strings = job.result()[0].data.c.get_bitstrings()
+        bits = (np.frombuffer("".join(strings).encode(), dtype=np.uint8)
+                .reshape(len(strings), -1) - 48)
+        voted = (bits.sum(axis=0) * 2 > len(strings))        # per-bit majority
+        text = "".join("1" if v else "0" for v in voted)[::-1]  # clbit j at index j
+        for i, q in enumerate(chunk):
+            planned ^= 1 << q
+            read = int(text[i * n:(i + 1) * n][::-1], 2)
+            IBM_STATS["steps"] += 1
+            IBM_STATS["misread"] += read != planned
+            yield read, q
+
+
 def quantum_gray_walk(n, m, known, backend="auto", device="GPU"):
     """Run the X-gate walk, yielding (register value, qubit just flipped)."""
     backend = resolve_backend(backend, n)
+    if backend == "ibm":
+        yield from ibm_walk(n, m, known)
+        return
     if backend in AER_METHODS:
         yield from aer_walk(n, m, known, device, AER_METHODS[backend])
         return
@@ -515,7 +658,11 @@ def cmd_single(args):
                     pow_bits=args.pow, target_hex=args.target)
     m = max(0, min(args.m, n)) if puzzle.has_oracle else 0
     backend = resolve_backend(args.backend, n)
+    if args.budget is None:
+        args.budget = IBM_DEFAULT_BUDGET if backend == "ibm" else DEFAULT_BUDGET
     budget = args.budget if args.budget > 0 else None
+    if backend == "ibm":
+        IBM_STATS.update(steps=0, misread=0, jobs=[], device=None)
 
     if puzzle.mode == "exact":
         print("Mode: exact preimage.  Solver is given: salt, target, oracle, n, m "
@@ -543,9 +690,21 @@ def cmd_single(args):
     rec.print(n)
 
     dev = (f" on {args.device}" if backend == "aer"
-           else " on CPU" if backend in ("stabilizer", "mps") else "")
+           else " on CPU" if backend in ("stabilizer", "mps") else
+           f" on {'fake ' if IBM['fake'] else ''}"
+           f"{IBM_STATS['device'] or IBM['fake'] or IBM['name'] or 'IBM'}"
+           if backend == "ibm" else "")
     print(f"Quantum Gray walk: n={n} qubits, m={m} bits leaked, "
-          f"backend={backend}{dev} (SIMULATED)")
+          f"backend={backend}{dev} "
+          f"({'REAL DEVICE' if backend == 'ibm' and not IBM['fake'] else 'SIMULATED'})")
+    if backend == "ibm":
+        print(f"  device read-out             {IBM_STATS['steps'] - IBM_STATS['misread']}"
+              f"/{IBM_STATS['steps']} walk steps read back as the ideal register "
+              f"({IBM['shots']} shots, majority vote)")
+        if IBM_STATS["jobs"]:
+            print(f"  IBM jobs                    {len(IBM_STATS['jobs'])}: "
+                  + ", ".join(map(str, IBM_STATS["jobs"][:5]))
+                  + (" ..." if len(IBM_STATS["jobs"]) > 5 else ""))
     if not puzzle.has_oracle:
         print("  oracle                      none (no winning nonce could be found "
               "by the referee)")
@@ -616,6 +775,9 @@ def cmd_single(args):
     print(f"  elapsed                     {elapsed:.3f}s")
     print("\nThis is the classical algorithm as a circuit: one X per Gray step, "
           "no superposition,\nno speedup, and the leak oracle is simulated.")
+    if backend == "ibm":
+        print("Running it on IBM hardware changes nothing about the algorithm; "
+              "the device only\nholds and reads back a basis state, with noise.")
     return 0 if ok else 1
 
 
@@ -806,6 +968,39 @@ def cmd_selftest():
                 check(f"aer[{dev}] finds valid nonce (n={n_}, m={m_})",
                       pz.check(f) and h <= 1 << (n_ - m_))
 
+    # IBM backend, exercised on local noisy fakes (no account needed).
+    if have_ibm() and have_aer():
+        IBM.update(name=None, instance=None, shots=64, chunk=7)
+        for fake, n_, m_ in [("FakeManilaV2", 5, 1), ("FakeManilaV2", 4, 0)]:
+            IBM["fake"] = fake
+            pz = Puzzle(n_, 5)
+            IBM_STATS.update(steps=0, misread=0, jobs=[], device=None)
+            f, h, q, known = solve_quantum(pz.salt, pz.accept, pz.verify, n_, m_,
+                                           backend="ibm")
+            seq = [c for c, _ in quantum_gray_walk(n_, m_, known, "ibm")]
+            cseq = list(gray_walk(known, [1 << b for b in range(m_, n_)]))
+            check(f"ibm[{fake}] walk == classical gray_walk (n={n_}, m={m_}), "
+                  f"crosses chunk boundary", seq == cseq)
+            check(f"ibm[{fake}] finds valid nonce (n={n_}, m={m_})", pz.check(f))
+            check(f"ibm[{fake}] reports read-out statistics",
+                  IBM_STATS["steps"] > 0 and IBM_STATS["device"] == "fake_manila")
+        try:
+            list(quantum_gray_walk(40, 30, 0, "ibm"))
+            toowide = False
+        except RuntimeError:
+            toowide = True
+        check("ibm: n larger than the device raises a clear error", toowide)
+        IBM["fake"] = "NoSuchFake"
+        try:
+            list(quantum_gray_walk(4, 0, 0, "ibm"))
+            unk = False
+        except RuntimeError:
+            unk = True
+        check("ibm: unknown fake backend raises a clear error", unk)
+        IBM.update(fake=None, shots=IBM_DEFAULT_SHOTS, chunk=IBM_DEFAULT_CHUNK)
+    else:
+        print("SKIP: qiskit-ibm-runtime not installed; ibm checks not run")
+
     # Low-memory Aer methods, up to 256 qubits.
     if have_aer():
         for method in ("stabilizer", "mps"):
@@ -829,21 +1024,32 @@ def cmd_selftest():
 def main():
     p = argparse.ArgumentParser(
         description="Quantum-circuit Gray-code skip-XOR PoW demo (simulation only)")
-    p.add_argument("--n", type=int, default=21, help=f"nonce width in bits (1..{MAX_N})")
-    p.add_argument("--m", type=int, default=21,
+    p.add_argument("--n", type=int, default=25, help=f"nonce width in bits (1..{MAX_N})")
+    p.add_argument("--m", type=int, default=25,
                    help="bits leaked by the oracle (ignored if no oracle exists)")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--salt", default="toy-demo", help="text prepended to the nonce")
     p.add_argument("--rows", type=int, default=40,
                    help="hash rows to print (0 = all); the last row is always shown")
-    p.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
-                   help=f"max hashes (default {DEFAULT_BUDGET:,}; 0 = unlimited)")
+    p.add_argument("--budget", type=int, default=None,
+                   help=f"max hashes (default {DEFAULT_BUDGET:,}, or "
+                        f"{IBM_DEFAULT_BUDGET} on ibm; 0 = unlimited)")
     p.add_argument("--backend",
                    choices=["auto", "statevector", "basis", "aer", "stabilizer",
-                            "mps"],
-                   default="aer")
+                            "mps", "ibm"],
+                   default="auto")
     p.add_argument("--device", choices=["GPU", "CPU"], default="CPU",
                    help="Aer device (only used with --backend aer)")
+    p.add_argument("--ibm-backend", metavar="NAME",
+                   help="IBM device, e.g. ibm_brisbane (default: least busy)")
+    p.add_argument("--ibm-fake", metavar="CLASS",
+                   help="local noisy fake device instead, e.g. FakeManilaV2")
+    p.add_argument("--ibm-instance", metavar="CRN",
+                   help="IBM Quantum Platform instance (default: saved account's)")
+    p.add_argument("--ibm-shots", type=int, default=IBM_DEFAULT_SHOTS,
+                   help="shots per job, majority-voted per bit")
+    p.add_argument("--ibm-chunk", type=int, default=IBM_DEFAULT_CHUNK,
+                   help="walk steps per job (each step = X + full read-out)")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--pow", type=int, metavar="D",
                    help="PoW: win with at least D leading zero bits")
@@ -860,6 +1066,10 @@ def main():
         p.error(f"--backend statevector supports --n up to {STATEVECTOR_MAX_QUBITS}")
     if args.backend == "aer" and args.n > AER_MAX_QUBITS:
         p.error(f"--backend aer supports --n up to {AER_MAX_QUBITS}")
+
+    IBM.update(name=args.ibm_backend, fake=args.ibm_fake,
+               instance=args.ibm_instance or os.environ.get("QISKIT_IBM_INSTANCE"),
+               shots=args.ibm_shots, chunk=args.ibm_chunk)
 
     try:
         code = cmd_selftest() if args.selftest else cmd_single(args)

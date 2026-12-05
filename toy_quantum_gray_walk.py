@@ -23,27 +23,31 @@ XOR as the classical walk, so the hash count is identical to the classical
 solver.  This is classical reversible computation written as a circuit; it
 gives NO quantum speedup, and the leak oracle is SIMULATED.
 
-Backends for running the X-gate walk
-  statevector  real Qiskit Statevector, gate by gate (n <= 12; CPU only)
-  aer          Qiskit Aer statevector simulator; --device GPU runs it through
-               CUDA (needs qiskit-aer-gpu, Linux, NVIDIA GPU).  n <= 28.
-               The walk is cut into chunks, one Aer job per chunk.
+Backends for running the X-gate walk (memory is for the simulator state)
+  statevector  real Qiskit Statevector, gate by gate (n <= 12; 2^n amplitudes)
+  aer          Qiskit Aer statevector simulator, single precision, read out
+               with 1-shot measurements (no 2^n probability tables).
+               --device GPU runs it through CUDA.  n <= 28 (2^n * 8 bytes).
   stabilizer   Qiskit Aer stabilizer simulator (CPU).  X-only circuits are
-               Clifford, so memory is polynomial: runs n up to 64 as real Qiskit
-               circuits, with a measurement after every X gate.
+               Clifford, so memory is O(n^2) bits.  Real Qiskit circuits up
+               to n = 256 qubits.
+  mps          Qiskit Aer matrix-product-state simulator (CPU).  A basis
+               state is a product state (bond dimension 1), so memory is
+               O(n).  Real Qiskit circuits up to n = 256 qubits.
   basis        applies the same X gates to the basis-state integer.  Exact for
-               X-only circuits (a basis state stays a basis state), and it
-               scales to n = 64.  It is a classical emulation, not Qiskit.
-  auto         statevector if Qiskit is installed and n <= 12, else basis.
+               X-only circuits.  It is a classical emulation, not Qiskit.
+  auto         statevector if n <= 12 and Qiskit is installed, else stabilizer
+               if Aer is installed, else basis.
 
 GPU note
   The circuit is X gates on a basis state, so the GPU has nothing to speed up:
   expect the aer backend to be SLOWER than basis.  The SHA-256 hashing runs on
   the CPU either way and is the real bottleneck.
 
-Limits you can now change
-  --n up to 64 bits (Bitcoin's nonce field is 32), --budget caps hashes so a
-  huge space stops cleanly, the walk and row display stream in O(1) memory.
+Memory
+  Everything except the simulator state is O(1) or O(n): the walk, the row
+  display, the referee's winner count (reservoir sampling, no list), and the
+  Aer read-out (a bounded number of clbits per job).
   What cannot change: a target needing 2^k hashes still needs ~2^k hashes.
 
 Information barrier
@@ -59,15 +63,16 @@ Information barrier
   --selftest.)
 
 Usage
-  python toy_quantum_gray_walk.py                         # exact, n=10, m=4
+  python toy_quantum_gray_walk.py                         # exact, n=25, m=25
   python toy_quantum_gray_walk.py --n 12 --pow 6 --m 4    # PoW, 6 zero bits
   python toy_quantum_gray_walk.py --n 32 --pow 20 --m 12  # 32-bit nonce
+  python toy_quantum_gray_walk.py --n 128 --pow 12 --m 116 --backend mps
   python toy_quantum_gray_walk.py --n 32 --target 0000...
   python toy_quantum_gray_walk.py --backend aer --device GPU --n 20 --pow 8 --m 8
-  python toy_quantum_gray_walk.py --backend aer --device CPU --n 12
   python toy_quantum_gray_walk.py --selftest
 Optional: pip install qiskit                 (statevector backend)
-          pip install qiskit qiskit-aer-gpu  (aer backend; CUDA 12, Linux)
+          pip install qiskit qiskit-aer      (aer, stabilizer, mps backends)
+          pip install qiskit qiskit-aer-gpu  (aer on GPU; CUDA 12, Linux)
           pip install qiskit-aer-gpu-cu11    (CUDA 11)
 """
 
@@ -80,14 +85,20 @@ import random
 import sys
 import time
 
-MAX_N = 64
+MAX_N = 256
 STATEVECTOR_MAX_QUBITS = 12        # 2^n amplitudes, one evolve() per step
-AER_MAX_QUBITS = 28                # 2^n amplitudes (8 bytes each in single precision)
-AER_CHUNK = 256                    # walk steps simulated per Aer job
+AER_MAX_QUBITS = 28                # 2^n amplitudes (8 bytes each, single precision)
+AER_CHUNK = 256                    # max walk steps simulated per Aer job
+AER_CHUNK_CLBITS = 1 << 15         # max classical bits read out per Aer job
 PLANT_ENUMERATE_MAX_N = 16         # referee counts winners exactly up to here
 PLANT_SAMPLE_BUDGET = 1 << 20      # above that it samples this many nonces
 DEFAULT_BUDGET = 1 << 22           # hashes before the solver stops
-CIRCUIT_BUILD_MAX_STEPS = 1 << 16  # larger walks: report gate counts only
+CIRCUIT_BUILD_MAX_STEPS = 1 << 14  # larger walks: report gate counts only
+
+# backend name -> Aer simulation method
+AER_METHODS = {"aer": "statevector",
+               "stabilizer": "stabilizer",
+               "mps": "matrix_product_state"}
 
 
 class SearchEnded(RuntimeError):
@@ -172,10 +183,15 @@ class Puzzle:
             # Referee plants one winning nonce (if it can find one) for the oracle.
             rng = random.Random(f"{seed}:{salt.hex()}")
             if n <= PLANT_ENUMERATE_MAX_N:
-                valid = [x for x in range(1 << n)
-                         if self.accept(salted_sha256(salt, x, n))]
-                self.__valid = len(valid)
-                self.__planted = rng.choice(valid) if valid else None
+                # Reservoir sampling: count winners and pick one uniformly
+                # without storing the list of winners.
+                count = 0
+                for x in range(1 << n):
+                    if self.accept(salted_sha256(salt, x, n)):
+                        count += 1
+                        if rng.randrange(count) == 0:
+                            self.__planted = x
+                self.__valid = count
             else:
                 for _ in range(PLANT_SAMPLE_BUDGET):
                     x = rng.getrandbits(n)
@@ -237,7 +253,8 @@ def leak_low_bits(verify, m):
 
 
 def gray_walk(start, free_masks):
-    """Classical reference: yield start, then each value one bit flip apart."""
+    """Classical reference: yield start, then each value one bit flip apart.
+    Lazy: O(len(free_masks)) memory even when 2^len is astronomically large."""
     x = start
     yield x
     for i in range(1, 1 << len(free_masks)):
@@ -303,98 +320,84 @@ def aer_devices():
 
 def resolve_backend(backend, n):
     if backend == "auto":
-        return "statevector" if n <= STATEVECTOR_MAX_QUBITS and have_qiskit() \
-            else "basis"
+        if n <= STATEVECTOR_MAX_QUBITS and have_qiskit():
+            return "statevector"
+        return "stabilizer" if have_aer() else "basis"
     if backend == "statevector" and n > STATEVECTOR_MAX_QUBITS:
         raise ValueError(f"statevector backend supports n <= "
-                         f"{STATEVECTOR_MAX_QUBITS}; use --backend basis")
+                         f"{STATEVECTOR_MAX_QUBITS}; use --backend "
+                         f"stabilizer, mps or basis")
     if backend == "aer" and n > AER_MAX_QUBITS:
         raise ValueError(f"aer backend supports n <= {AER_MAX_QUBITS}; "
-                         f"use --backend basis")
+                         f"use --backend stabilizer, mps or basis")
     return backend
 
 
 def aer_simulator(device, n, method="statevector"):
     if not have_aer():
-        raise RuntimeError("qiskit-aer is not installed. For GPU: "
-                           "pip install qiskit qiskit-aer-gpu")
+        raise RuntimeError("qiskit-aer is not installed. Try: "
+                           "pip install qiskit qiskit-aer "
+                           "(GPU: qiskit-aer-gpu)")
     from qiskit_aer import AerSimulator
-    if method == "stabilizer":              # CPU only, no precision option
-        return AerSimulator(method="stabilizer")
+    if method in ("stabilizer", "matrix_product_state"):   # CPU only
+        return AerSimulator(method=method)
     avail = aer_devices()
     if device not in avail:
         raise RuntimeError(
             f"Aer device {device} not available (have {list(avail)}). For GPU: "
             "pip install qiskit-aer-gpu on Linux with an NVIDIA GPU + CUDA.")
-    return AerSimulator(method="statevector", device=device,
-                        precision="single" if n > 20 else "double")
-
-
-def _probs_key_to_int(key):
-    """Aer returns int keys in recent versions, hex ('0x..') strings in older."""
-    if isinstance(key, int):
-        return key
-    return int(key, 16) if key.startswith("0x") else int(key, 2)
+    # Basis-state amplitudes are exactly 0 or 1, so single precision is exact
+    # and halves the statevector memory.
+    return AerSimulator(method="statevector", device=device, precision="single")
 
 
 def aer_walk(n, m, known, device="GPU", method="statevector"):
     """
-    Same X-gate walk, simulated by Aer (CUDA if device="GPU").  The walk is
-    cut into chunks; each chunk is one circuit with a save_probabilities_dict
-    after every X, so the register is read out at every step.  The state is
-    carried between chunks by re-preparing it with X gates.
+    Same X-gate walk, simulated by Aer.  The walk is cut into chunks; each
+    chunk is one circuit that measures the whole register after every X into
+    its own slice of one classical register, with a single shot.  Measuring a
+    basis state is deterministic, and unlike save_probabilities_dict it never
+    builds a 2^n table.  The state is carried between chunks by re-preparing
+    it with X gates.  Chunk length is capped so a job reads out at most
+    AER_CHUNK_CLBITS classical bits, which keeps memory bounded for large n.
     """
-    from qiskit import ClassicalRegister, QuantumCircuit, transpile
-    import qiskit_aer  # noqa: F401  (adds save_* methods to QuantumCircuit)
+    from qiskit import ClassicalRegister, QuantumCircuit
 
     sim = aer_simulator(device, n, method)
+    chunk_len = max(1, min(AER_CHUNK, AER_CHUNK_CLBITS // n))
     state = known
     yield state, None
     flips = walk_flips(n, m)
     while True:
-        chunk = list(itertools.islice(flips, AER_CHUNK))
+        chunk = list(itertools.islice(flips, chunk_len))
         if not chunk:
             return
+        creg = ClassicalRegister(n * len(chunk), "c")
         qc = QuantumCircuit(n)
-        if method == "stabilizer":
-            for i in range(len(chunk)):       # one n-bit register per step
-                qc.add_register(ClassicalRegister(n, f"c{i}"))
+        qc.add_register(creg)
         for b in range(n):                    # re-prepare current register
             if (state >> b) & 1:
                 qc.x(b)
         qc.barrier()
         for i, q in enumerate(chunk):
             qc.x(q)
-            if method == "stabilizer":        # read the register, deterministic
-                qc.measure(range(n), qc.cregs[i])
-            else:
-                qc.save_probabilities_dict(label=f"s{i}")
-        tqc = transpile(qc, sim, optimization_level=0)
-        if method == "stabilizer":
-            counts = sim.run(tqc, shots=1).result().get_counts()
-            (key,) = counts                   # one shot -> one outcome
-            parts = key.split()[::-1]         # Qiskit prints last register first
-            for part, q in zip(parts, chunk):
-                state = int(part, 2)          # qubit n-1 is leftmost
-                yield state, q
-            continue
-        data = sim.run(tqc, shots=1).result().data(0)
+            qc.measure(list(range(n)), creg[i * n:(i + 1) * n])
+        # No transpile: the circuit is only X and measure, which Aer runs
+        # natively, and transpile would cap the width at the target's qubit
+        # count (63 for the stabilizer and MPS methods).
+        counts = sim.run(qc, shots=1).result().get_counts()
+        (key,) = counts                       # one shot -> one outcome
+        bits = key.replace(" ", "")[::-1]     # clbit j is now at index j
         for i, q in enumerate(chunk):
-            probs = data[f"s{i}"]
-            key = max(probs, key=probs.get)
-            if probs[key] < 1 - 1e-6:
-                raise RuntimeError("register is not in a basis state")
-            state = _probs_key_to_int(key)
+            state = int(bits[i * n:(i + 1) * n][::-1], 2)
             yield state, q
 
 
 def quantum_gray_walk(n, m, known, backend="auto", device="GPU"):
     """Run the X-gate walk, yielding (register value, qubit just flipped)."""
     backend = resolve_backend(backend, n)
-    if backend in ("aer", "stabilizer"):
-        yield from aer_walk(n, m, known, device,
-                            "stabilizer" if backend == "stabilizer"
-                            else "statevector")
+    if backend in AER_METHODS:
+        yield from aer_walk(n, m, known, device, AER_METHODS[backend])
         return
     if backend == "basis":
         state = known                       # LEAK: X on the known 1-bits
@@ -449,22 +452,13 @@ def solve_classical(salt, accept, verify, n, m, budget=None):
     m = max(0, min(m, n))
     known, queries = leak_low_bits(verify, m)
     hashes = 0
-    for cand in gray_walk(known, [1 << b for b in range(m, n)]) \
-            if n - m <= 24 else _lazy_gray(known, n, m):
+    for cand in gray_walk(known, [1 << b for b in range(m, n)]):
         if budget is not None and hashes >= budget:
             raise BudgetExhausted(f"stopped after {hashes} hashes")
         hashes += 1
         if accept(salted_sha256(salt, cand, n)):
             return cand, hashes, queries, known
     raise NoWinner("no winning nonce in the searched space")
-
-
-def _lazy_gray(known, n, m):
-    x = known
-    yield x
-    for q in walk_flips(n, m):
-        x ^= 1 << q
-        yield x
 
 
 # ----------------------------------------------------------------------
@@ -549,7 +543,7 @@ def cmd_single(args):
     rec.print(n)
 
     dev = (f" on {args.device}" if backend == "aer"
-           else " on CPU" if backend == "stabilizer" else "")
+           else " on CPU" if backend in ("stabilizer", "mps") else "")
     print(f"Quantum Gray walk: n={n} qubits, m={m} bits leaked, "
           f"backend={backend}{dev} (SIMULATED)")
     if not puzzle.has_oracle:
@@ -591,6 +585,7 @@ def cmd_single(args):
         circuit_line = (f"{qc.num_qubits} qubits, "
                         f"X gates = {qc.count_ops().get('x', 0):,}, "
                         f"depth {qc.depth()}")
+        del qc
     cfound, chashes, _, _ = solve_classical(
         puzzle.salt, puzzle.accept, puzzle.verify, n, m)
     ok = puzzle.check(found) and puzzle.check(cfound)
@@ -646,13 +641,12 @@ def cmd_selftest():
     classical = list(gray_walk(0b101, [1 << b for b in range(m, n)]))
     check("basis backend == classical gray_walk",
           [c for c, _ in quantum_gray_walk(n, m, 0b101, "basis")] == classical)
-    check("walk_flips is lazy (n=64 costs no memory)",
-          next(walk_flips(64, 0)) == 0)
+    check("walk_flips is lazy (n=256 costs no memory)",
+          next(walk_flips(256, 0)) == 0)
+    check("gray_walk is lazy (n=256 costs no memory)",
+          next(gray_walk(0, [1 << b for b in range(256)])) == 0)
     check("X gate count formula",
           x_gate_count(9, 3, 0b101) == len(flips) + 2)
-    check("aer key parsing (int, hex, binary)",
-          _probs_key_to_int(31) == 31 and _probs_key_to_int("0x1f") == 31
-          and _probs_key_to_int("101") == 5)
 
     # Exact mode + information barrier (no qiskit needed).
     for n_, m_ in [(10, 0), (10, 5), (12, 12), (20, 12)]:
@@ -696,6 +690,9 @@ def cmd_selftest():
               (int.from_bytes(pz.target, "big") + 1).to_bytes(32, "big")))
     check("pow: some winner exists and oracle available",
           pz.valid_count() > 0 and pz.has_oracle and pz.check(pz.reveal()))
+    check("pow: reservoir winner count matches brute force",
+          pz.valid_count() == sum(
+              pz.accept(salted_sha256(pz.salt, v, 12)) for v in range(1 << 12)))
     for m_ in [0, 4, 8]:
         calls = []
 
@@ -720,6 +717,13 @@ def cmd_selftest():
                                    backend="basis")
     check("n=32 pow: m=22 leaked, walks <= 2^10 and wins",
           big.check(f) and h <= 1 << 10 and known == big.reveal() & ((1 << 22) - 1))
+
+    huge = Puzzle(256, 2, pow_bits=8)
+    f, h, q, known = solve_quantum(huge.salt, huge.accept, huge.verify, 256, 246,
+                                   backend="basis")
+    check("n=256 pow: m=246 leaked, walks <= 2^10 and wins",
+          huge.check(f) and h <= 1 << 10
+          and known == huge.reveal() & ((1 << 246) - 1))
 
     # Your external target: a PoW threshold no 2^n space can meet.
     T = "00000000000000000000657059b7bc67df704951dfc9113cbe19fe20b3ff3dee"
@@ -785,7 +789,7 @@ def cmd_selftest():
                 check(f"{label}: X count = formula (n={n_}, m={m_})",
                       ops.get("x", 0) == x_gate_count(n_, m_, known))
 
-        # Aer: run on every device it reports (CPU, and GPU if present).
+        # Aer statevector: every device it reports (CPU, and GPU if present).
         devs = aer_devices()
         if not devs:
             print("SKIP: qiskit-aer not installed; aer checks not run")
@@ -802,19 +806,20 @@ def cmd_selftest():
                 check(f"aer[{dev}] finds valid nonce (n={n_}, m={m_})",
                       pz.check(f) and h <= 1 << (n_ - m_))
 
+    # Low-memory Aer methods, up to 256 qubits.
     if have_aer():
-        for n_, m_ in [(10, 0), (32, 22)]:
-            pz = Puzzle(n_, 5) if n_ <= 12 else Puzzle(n_, 5, pow_bits=8)
-            f, h, q, known = solve_quantum(pz.salt, pz.accept, pz.verify,
-                                           n_, m_, backend="stabilizer")
-            cseq = list(itertools.islice(
-                gray_walk(known, [1 << b for b in range(m_, n_)])
-                if n_ - m_ <= 24 else _lazy_gray(known, n_, m_), 700))
-            sseq = list(itertools.islice(
-                (c for c, _ in quantum_gray_walk(n_, m_, known, "stabilizer")), 700))
-            check(f"stabilizer == classical gray_walk (n={n_}, m={m_})",
-                  sseq == cseq)
-            check(f"stabilizer finds valid nonce (n={n_}, m={m_})", pz.check(f))
+        for method in ("stabilizer", "mps"):
+            for n_, m_ in [(10, 0), (32, 22), (256, 246)]:
+                pz = Puzzle(n_, 5) if n_ <= 12 else Puzzle(n_, 5, pow_bits=8)
+                f, h, q, known = solve_quantum(pz.salt, pz.accept, pz.verify,
+                                               n_, m_, backend=method)
+                cseq = list(itertools.islice(
+                    gray_walk(known, [1 << b for b in range(m_, n_)]), 700))
+                sseq = list(itertools.islice(
+                    (c for c, _ in quantum_gray_walk(n_, m_, known, method)), 700))
+                check(f"{method} == classical gray_walk (n={n_}, m={m_})",
+                      sseq == cseq)
+                check(f"{method} finds valid nonce (n={n_}, m={m_})", pz.check(f))
 
     print("\nAll self-tests passed." if not failures
           else f"\n{failures} test(s) FAILED.")
@@ -824,8 +829,8 @@ def cmd_selftest():
 def main():
     p = argparse.ArgumentParser(
         description="Quantum-circuit Gray-code skip-XOR PoW demo (simulation only)")
-    p.add_argument("--n", type=int, default=25, help=f"nonce width in bits (1..{MAX_N})")
-    p.add_argument("--m", type=int, default=25,
+    p.add_argument("--n", type=int, default=21, help=f"nonce width in bits (1..{MAX_N})")
+    p.add_argument("--m", type=int, default=21,
                    help="bits leaked by the oracle (ignored if no oracle exists)")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--salt", default="toy-demo", help="text prepended to the nonce")
@@ -833,7 +838,9 @@ def main():
                    help="hash rows to print (0 = all); the last row is always shown")
     p.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
                    help=f"max hashes (default {DEFAULT_BUDGET:,}; 0 = unlimited)")
-    p.add_argument("--backend", choices=["auto", "statevector", "basis", "aer", "stabilizer"],
+    p.add_argument("--backend",
+                   choices=["auto", "statevector", "basis", "aer", "stabilizer",
+                            "mps"],
                    default="aer")
     p.add_argument("--device", choices=["GPU", "CPU"], default="CPU",
                    help="Aer device (only used with --backend aer)")

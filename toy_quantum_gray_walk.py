@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""
+Toy proof-of-work "leak + Gray-code skip-XOR" demo as a Qiskit circuit.
+NO GROVER.  STANDALONE SIMULATION.
+
+Modes (what counts as success)
+  default        exact preimage:   sha256(salt || nonce) == target
+  --pow D        proof of work:    digest has at least D leading zero bits
+  --target HEX   proof of work:    digest <= HEX (as 256-bit integers)
+
+The isomorphism with toy_skip_xor_demo.py
+  classical                         quantum (this file)
+  ------------------------------    --------------------------------------
+  n-bit candidate integer           n-qubit register in a basis state
+  LEAK: set the low m bits          X gates on the leaked qubits that are 1
+  gray_walk: x ^= mask (1 bit)      one X gate per step on qubit m + ctz(i)
+  hash candidate, compare           read the register, hash it, test accept()
+  2^(n-m) candidates worst case     2^(n-m) - 1 X gates after the leak
+
+The register is always a single computational-basis state: no superposition,
+no entanglement, no amplitude amplification.  Each step is the same one-bit
+XOR as the classical walk, so the hash count is identical to the classical
+solver.  This is classical reversible computation written as a circuit; it
+gives NO quantum speedup, and the leak oracle is SIMULATED.
+
+Backends for running the X-gate walk
+  statevector  real Qiskit Statevector, gate by gate (n <= 12; exponential)
+  basis        applies the same X gates to the basis-state integer.  Exact for
+               X-only circuits (a basis state stays a basis state), and it
+               scales to n = 64.  It is a classical emulation, not Qiskit.
+  auto         statevector if Qiskit is installed and n <= 12, else basis.
+
+Limits you can now change
+  --n up to 64 bits (Bitcoin's nonce field is 32), --budget caps hashes so a
+  huge space stops cleanly, the walk and row display stream in O(1) memory.
+  What cannot change: a target needing 2^k hashes still needs ~2^k hashes.
+
+Information barrier
+  Secrets live only inside Puzzle (the "oracle side").  The solver gets
+  exactly: salt, the public accept() rule, the oracle's verify(bit, value),
+  and the widths n and m.  It learns the low m bits ONLY by calling verify.
+  It finds a winning nonce by hashing candidates until accept() says yes.
+  Only afterwards does the referee (Puzzle.check / reveal) look at the result.
+  In PoW modes the oracle leaks bits of a "planted" winning nonce (chosen by
+  the referee); if none can be found there is no oracle and m is forced to 0.
+  Real mining has no such oracle.  (Python cannot truly hide attributes; the
+  barrier is enforced by what the solver functions are passed, and checked in
+  --selftest.)
+
+Usage
+  python toy_quantum_gray_walk.py                         # exact, n=10, m=4
+  python toy_quantum_gray_walk.py --n 12 --pow 6 --m 4    # PoW, 6 zero bits
+  python toy_quantum_gray_walk.py --n 32 --pow 20 --m 12  # 32-bit nonce
+  python toy_quantum_gray_walk.py --n 32 --target 0000...
+  python toy_quantum_gray_walk.py --selftest
+Optional: pip install qiskit   (needed only for the statevector backend)
+"""
+
+import argparse
+import hashlib
+import hmac
+import math
+import random
+import sys
+import time
+
+MAX_N = 64
+STATEVECTOR_MAX_QUBITS = 12        # 2^n amplitudes, one evolve() per step
+PLANT_ENUMERATE_MAX_N = 16         # referee counts winners exactly up to here
+PLANT_SAMPLE_BUDGET = 1 << 20      # above that it samples this many nonces
+DEFAULT_BUDGET = 1 << 22           # hashes before the solver stops
+CIRCUIT_BUILD_MAX_STEPS = 1 << 16  # larger walks: report gate counts only
+
+
+class SearchEnded(RuntimeError):
+    pass
+
+
+class NoWinner(SearchEnded):
+    """The whole (leak-restricted) space was hashed and nothing won."""
+
+
+class BudgetExhausted(SearchEnded):
+    """The hash budget ran out before the space did."""
+
+
+def salted_sha256(salt, value, n):
+    return hashlib.sha256(salt + value.to_bytes((n + 7) // 8, "big")).digest()
+
+
+def leading_zero_bits(digest):
+    return 256 - int.from_bytes(digest, "big").bit_length()
+
+
+def log2_hashes_to_win(target):
+    """Expected hashes for a random digest to be <= target, as log2."""
+    return 256 - math.log2(int.from_bytes(target, "big") + 1)
+
+
+def human_duration(seconds):
+    if seconds < 120:
+        return f"{seconds:.1f} seconds"
+    if seconds < 7200:
+        return f"{seconds / 60:.1f} minutes"
+    if seconds < 172800:
+        return f"{seconds / 3600:.1f} hours"
+    days = seconds / 86400
+    if days < 730:
+        return f"{days:.1f} days"
+    years = days / 365.25
+    return f"{years:.1f} years" if years < 1e6 else f"{years:.2e} years"
+
+
+# ----------------------------------------------------------------------
+# Oracle side: owns the secrets.  The solver never touches this class.
+# ----------------------------------------------------------------------
+
+class Puzzle:
+    """
+    Public to the solver: salt, target (display), accept, n, verify.
+    Referee only (after the solve): check, reveal, valid_count.
+    """
+
+    def __init__(self, n, seed, salt=b"toy-demo", pow_bits=None, target_hex=None):
+        if pow_bits is not None and target_hex is not None:
+            raise ValueError("use either pow_bits or target_hex, not both")
+        if not 1 <= n <= MAX_N:
+            raise ValueError(f"n must be 1..{MAX_N}")
+        self.n, self.salt = n, salt
+        self.__threshold = None
+        self.__planted = None
+        self.__valid = None
+        self.__tags = None
+
+        if target_hex is not None:
+            t = target_hex.strip().lower()
+            if len(t) != 64 or any(c not in "0123456789abcdef" for c in t):
+                raise ValueError("target must be 64 hex characters (32 bytes)")
+            self.target = bytes.fromhex(t)       # bytes, never str
+            self.__threshold = int.from_bytes(self.target, "big")
+        elif pow_bits is not None:
+            if not 0 <= pow_bits <= 255:
+                raise ValueError("pow_bits must be 0..255")
+            self.__threshold = (1 << (256 - pow_bits)) - 1
+            self.target = self.__threshold.to_bytes(32, "big")
+        else:
+            secret = random.Random(f"{seed}:{salt.hex()}").getrandbits(n)
+            self.target = salted_sha256(salt, secret, n)
+            self.__planted = secret
+
+        self.mode = "exact" if self.__threshold is None else "pow"
+
+        if self.mode == "pow":
+            # Referee plants one winning nonce (if it can find one) for the oracle.
+            rng = random.Random(f"{seed}:{salt.hex()}")
+            if n <= PLANT_ENUMERATE_MAX_N:
+                valid = [x for x in range(1 << n)
+                         if self.accept(salted_sha256(salt, x, n))]
+                self.__valid = len(valid)
+                self.__planted = rng.choice(valid) if valid else None
+            else:
+                for _ in range(PLANT_SAMPLE_BUDGET):
+                    x = rng.getrandbits(n)
+                    if self.accept(salted_sha256(salt, x, n)):
+                        self.__planted = x
+                        break
+
+        self.has_oracle = self.__planted is not None
+        if self.has_oracle:
+            self.__key = random.Random(seed).randbytes(32)
+            self.__tags = [self.__tag(i, (self.__planted >> i) & 1)
+                           for i in range(n)]
+
+    def accept(self, digest):
+        """Public rule: does this digest win?"""
+        if self.__threshold is None:
+            return digest == self.target
+        return int.from_bytes(digest, "big") <= self.__threshold
+
+    def log2_expected_winners(self):
+        """log2 of the expected number of winners among 2^n random digests."""
+        if self.__threshold is None:
+            return self.n - 256
+        return self.n + math.log2(self.__threshold + 1) - 256
+
+    def __tag(self, bit_index, bit_value):
+        return hmac.new(self.__key, f"{bit_index}:{bit_value}".encode(),
+                        hashlib.sha256).digest()
+
+    def verify(self, bit_index, bit_value):
+        """The oracle: is bit `bit_index` of the (planted) nonce `bit_value`?"""
+        if not self.has_oracle:
+            raise RuntimeError("no oracle: no winning nonce is known here")
+        return hmac.compare_digest(self.__tag(bit_index, bit_value),
+                                   self.__tags[bit_index])
+
+    def check(self, found):          # referee, after the solve
+        return self.accept(salted_sha256(self.salt, found, self.n))
+
+    def reveal(self):                # referee, after the solve
+        return self.__planted
+
+    def valid_count(self):           # referee; None = not counted (large n)
+        return 1 if self.mode == "exact" else self.__valid
+
+
+# ----------------------------------------------------------------------
+# Solver side: sees only salt, accept, verify, n, m
+# ----------------------------------------------------------------------
+
+def leak_low_bits(verify, m):
+    """Learn the low m bits through the oracle.  Returns (known, queries)."""
+    known, queries = 0, 0
+    for bit in range(m):
+        queries += 1
+        if not verify(bit, 0):
+            known |= 1 << bit
+    return known, queries
+
+
+def gray_walk(start, free_masks):
+    """Classical reference: yield start, then each value one bit flip apart."""
+    x = start
+    yield x
+    for i in range(1, 1 << len(free_masks)):
+        x ^= free_masks[(i & -i).bit_length() - 1]
+        yield x
+
+
+def walk_flips(n, m):
+    """Lazily yield the qubit to X at each Gray step (O(1) memory)."""
+    for i in range(1, 1 << (n - m)):
+        yield m + (i & -i).bit_length() - 1
+
+
+def x_gate_count(n, m, known):
+    return bin(known).count("1") + (1 << (n - m)) - 1
+
+
+def build_walk_circuit(n, m, known):
+    """Whole walk as one circuit; a barrier marks each read-out point."""
+    from qiskit import QuantumCircuit
+    qc = QuantumCircuit(n)
+    for b in range(m):                      # LEAK
+        if (known >> b) & 1:
+            qc.x(b)
+    qc.barrier()
+    for q in walk_flips(n, m):              # SKIP-XOR: one X per step
+        qc.x(q)
+        qc.barrier()
+    return qc
+
+
+def read_register(sv):
+    """Candidate held by a basis-state register (qubit i = bit i)."""
+    idx = int(abs(sv.data).argmax())
+    if abs(sv.data[idx]) < 1 - 1e-9:
+        raise RuntimeError("register is not in a basis state")
+    return idx
+
+
+def have_qiskit():
+    try:
+        import qiskit  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def resolve_backend(backend, n):
+    if backend == "auto":
+        return "statevector" if n <= STATEVECTOR_MAX_QUBITS and have_qiskit() \
+            else "basis"
+    if backend == "statevector" and n > STATEVECTOR_MAX_QUBITS:
+        raise ValueError(f"statevector backend supports n <= "
+                         f"{STATEVECTOR_MAX_QUBITS}; use --backend basis")
+    return backend
+
+
+def quantum_gray_walk(n, m, known, backend="auto"):
+    """Run the X-gate walk, yielding (register value, qubit just flipped)."""
+    backend = resolve_backend(backend, n)
+    if backend == "basis":
+        state = known                       # LEAK: X on the known 1-bits
+        yield state, None
+        for q in walk_flips(n, m):          # SKIP-XOR: one X per step
+            state ^= 1 << q
+            yield state, q
+        return
+
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Statevector
+
+    sv = Statevector.from_label("0" * n)
+    prep = QuantumCircuit(n)
+    for b in range(m):
+        if (known >> b) & 1:
+            prep.x(b)
+    sv = sv.evolve(prep)
+    yield read_register(sv), None
+    for q in walk_flips(n, m):
+        step = QuantumCircuit(n)
+        step.x(q)
+        sv = sv.evolve(step)
+        yield read_register(sv), q
+
+
+def solve_quantum(salt, accept, verify, n, m, on_step=None,
+                  backend="auto", budget=None):
+    """
+    Returns (found, hashes, oracle_queries, known_low_bits).
+    Raises NoWinner (space exhausted) or BudgetExhausted.
+    on_step(step, flipped_qubit, candidate, digest, matched) is optional.
+    """
+    m = max(0, min(m, n))
+    known, queries = leak_low_bits(verify, m)
+    hashes = 0
+    for cand, q in quantum_gray_walk(n, m, known, backend):
+        if budget is not None and hashes >= budget:
+            raise BudgetExhausted(f"stopped after {hashes} hashes")
+        digest = salted_sha256(salt, cand, n)
+        matched = accept(digest)
+        if on_step:
+            on_step(hashes, q, cand, digest, matched)
+        hashes += 1
+        if matched:
+            return cand, hashes, queries, known
+    raise NoWinner("no winning nonce in the searched space")
+
+
+def solve_classical(salt, accept, verify, n, m, budget=None):
+    m = max(0, min(m, n))
+    known, queries = leak_low_bits(verify, m)
+    hashes = 0
+    for cand in gray_walk(known, [1 << b for b in range(m, n)]) \
+            if n - m <= 24 else _lazy_gray(known, n, m):
+        if budget is not None and hashes >= budget:
+            raise BudgetExhausted(f"stopped after {hashes} hashes")
+        hashes += 1
+        if accept(salted_sha256(salt, cand, n)):
+            return cand, hashes, queries, known
+    raise NoWinner("no winning nonce in the searched space")
+
+
+def _lazy_gray(known, n, m):
+    x = known
+    yield x
+    for q in walk_flips(n, m):
+        x ^= 1 << q
+        yield x
+
+
+# ----------------------------------------------------------------------
+# Streaming display
+# ----------------------------------------------------------------------
+
+class Recorder:
+    """Keeps only the rows needed for display plus best-so-far (O(1) memory)."""
+
+    def __init__(self, rows_limit):
+        self.limit = rows_limit            # 0 = keep everything
+        self.head, self.last = [], None
+        self.count = 0
+        self.best_cand, self.best_lz = None, -1
+
+    def __call__(self, step, q, cand, digest, hit):
+        row = (step, q, cand, digest, hit)
+        self.count += 1
+        self.last = row
+        if self.limit == 0 or len(self.head) < self.limit - 1:
+            self.head.append(row)
+        z = leading_zero_bits(digest)
+        if z > self.best_lz:
+            self.best_cand, self.best_lz = cand, z
+
+    def print(self, n):
+        print(f"{'step':>6} {'X on':>5} {'register':>{max(n, 8)}} {'lz':>4}  "
+              "sha256(salt || candidate)")
+
+        def line(r):
+            step, q, cand, digest, hit = r
+            flip = "leak" if q is None else f"q{q}"
+            print(f"{step:>6} {flip:>5} {cand:0{max(n, 8)}b} "
+                  f"{leading_zero_bits(digest):>4}  "
+                  f"{digest.hex()}{'  <-- MATCH' if hit else ''}")
+
+        for r in self.head:
+            line(r)
+        if self.last is not None and self.count > len(self.head):
+            hidden = self.count - len(self.head) - 1
+            if hidden > 0:
+                print(f"{'...':>6}   ({hidden:,} rows hidden; --rows 0 for all)")
+            line(self.last)
+        print()
+
+
+# ----------------------------------------------------------------------
+# Commands
+# ----------------------------------------------------------------------
+
+def cmd_single(args):
+    n = args.n
+    puzzle = Puzzle(n, args.seed, salt=args.salt.encode(),
+                    pow_bits=args.pow, target_hex=args.target)
+    m = max(0, min(args.m, n)) if puzzle.has_oracle else 0
+    backend = resolve_backend(args.backend, n)
+    budget = args.budget if args.budget > 0 else None
+
+    if puzzle.mode == "exact":
+        print("Mode: exact preimage.  Solver is given: salt, target, oracle, n, m "
+              "- NOT the secret.\n")
+    else:
+        print(f"Mode: proof of work.  A nonce wins if sha256(salt || nonce) <= "
+              f"target\n  (target has {leading_zero_bits(puzzle.target)} leading "
+              f"zero bits).  Solver is given: salt, target, oracle, n, m.\n")
+    print(f"target = {puzzle.target.hex()}\n")
+
+    rec = Recorder(args.rows)
+    t0 = time.perf_counter()
+    outcome, found, hashes, queries, known = "found", None, 0, 0, 0
+    try:
+        found, hashes, queries, known = solve_quantum(
+            puzzle.salt, puzzle.accept, puzzle.verify, n, m, on_step=rec,
+            backend=backend, budget=budget)
+    except NoWinner:
+        outcome, hashes = "nowinner", rec.count
+    except BudgetExhausted:
+        outcome, hashes = "budget", rec.count
+    elapsed = time.perf_counter() - t0
+    rate = hashes / elapsed if elapsed > 0 else float("inf")
+
+    rec.print(n)
+
+    print(f"Quantum Gray walk: n={n} qubits, m={m} bits leaked, "
+          f"backend={backend} (SIMULATED)")
+    if not puzzle.has_oracle:
+        print("  oracle                      none (no winning nonce could be found "
+              "by the referee)")
+
+    if outcome != "found":
+        print(f"  RESULT                      "
+              + (f"NO WINNER among all {hashes:,} candidates (2^{n - m})"
+                 if outcome == "nowinner" else
+                 f"BUDGET EXHAUSTED after {hashes:,} hashes (space is 2^{n - m}); "
+                 f"raise --budget"))
+        print(f"  best candidate              {rec.best_cand:0{max(n, 8)}b} with "
+              f"{rec.best_lz} leading zero bits")
+        print(f"  hash rate                   {rate:,.0f} hashes/s")
+        if puzzle.mode == "pow":
+            lg = log2_hashes_to_win(puzzle.target)
+            print(f"  hashes this target needs    about 2^{lg:.1f} (expected, "
+                  f"any order)")
+            print(f"  nonce width it would need   at least {math.ceil(lg)} bits "
+                  f"(you have n={n})")
+            print(f"  time at this hash rate      "
+                  f"{human_duration(2.0 ** lg / rate)}")
+        print(f"  expected winners in 2^{n}    about 2^"
+              f"{puzzle.log2_expected_winners():.1f}")
+        print(f"  elapsed                     {elapsed:.3f}s")
+        print("\nThe Gray walk changes the ORDER and the cost per step, not how "
+              "many hashes a target\nneeds: 2^k expected hashes stays 2^k.")
+        vc = puzzle.valid_count()
+        if outcome == "budget":
+            return 2
+        return 0 if vc == 0 else 1
+
+    steps = 1 << (n - m)
+    xg = x_gate_count(n, m, known)
+    circuit_line = f"{n} qubits, X gates = {xg:,} (counted, not built)"
+    if steps <= CIRCUIT_BUILD_MAX_STEPS and have_qiskit():
+        qc = build_walk_circuit(n, m, known)
+        circuit_line = (f"{qc.num_qubits} qubits, "
+                        f"X gates = {qc.count_ops().get('x', 0):,}, "
+                        f"depth {qc.depth()}")
+    cfound, chashes, _, _ = solve_classical(
+        puzzle.salt, puzzle.accept, puzzle.verify, n, m)
+    ok = puzzle.check(found) and puzzle.check(cfound)
+
+    fdig = salted_sha256(puzzle.salt, found, n)
+    print(f"  bits learned from oracle    {known:0{m}b}  ({queries} queries)"
+          if m else "  bits learned from oracle    none (0 queries)")
+    print(f"  free qubits walked          {n - m}")
+    print(f"  worst case candidates       2^{n - m} = {steps:,}")
+    print(f"  winning nonce               {found}  "
+          f"({leading_zero_bits(fdig)} leading zero bits)")
+    print(f"  winning hash                {fdig.hex()}")
+    extra = ""
+    if puzzle.mode == "pow":
+        vc = puzzle.valid_count()
+        extra = (f"planted nonce = {puzzle.reveal()}, "
+                 + (f"{vc} winners exist in 2^{n}; " if vc is not None
+                    else "winner count not enumerated at this n; "))
+    elif puzzle.reveal() is not None:
+        extra = f"secret = {puzzle.reveal()}; "
+    print(f"  referee check (post-solve)  {extra}"
+          f"{'valid' if ok else 'INVALID'}")
+    print(f"  hashes (quantum walk)       {hashes:,}")
+    print(f"  hashes (classical walk)     {chashes:,}  "
+          f"({'identical' if chashes == hashes else 'DIFFERENT'})")
+    print(f"  circuit                     {circuit_line}")
+    print(f"  hash rate                   {rate:,.0f} hashes/s")
+    print(f"  elapsed                     {elapsed:.3f}s")
+    print("\nThis is the classical algorithm as a circuit: one X per Gray step, "
+          "no superposition,\nno speedup, and the leak oracle is simulated.")
+    return 0 if ok else 1
+
+
+def cmd_selftest():
+    failures = 0
+
+    def check(name, cond):
+        nonlocal failures
+        print(f"{'PASS' if cond else 'FAIL'}: {name}")
+        failures += 0 if cond else 1
+
+    # Gate plan (no qiskit needed).
+    n, m = 9, 3
+    flips = list(walk_flips(n, m))
+    check("one X per step, 2^(n-m)-1 steps", len(flips) == (1 << (n - m)) - 1)
+    check("flips only touch free qubits", all(m <= q < n for q in flips))
+    x, seen = 0b101, set()
+    for q in [None] + flips:
+        if q is not None:
+            x ^= 1 << q
+        seen.add(x)
+    check("plan visits every candidate once", len(seen) == 1 << (n - m))
+    classical = list(gray_walk(0b101, [1 << b for b in range(m, n)]))
+    check("basis backend == classical gray_walk",
+          [c for c, _ in quantum_gray_walk(n, m, 0b101, "basis")] == classical)
+    check("walk_flips is lazy (n=64 costs no memory)",
+          next(walk_flips(64, 0)) == 0)
+    check("X gate count formula",
+          x_gate_count(9, 3, 0b101) == len(flips) + 2)
+
+    # Exact mode + information barrier (no qiskit needed).
+    for n_, m_ in [(10, 0), (10, 5), (12, 12), (20, 12)]:
+        pz = Puzzle(n_, 3)
+        calls = []
+
+        def spy(bit, val, pz=pz, calls=calls):
+            calls.append(bit)
+            return pz.verify(bit, val)
+
+        f, h, q, known = solve_classical(pz.salt, pz.accept, spy, n_, m_)
+        check(f"exact: solver recovers secret (n={n_}, m={m_})",
+              pz.check(f) and f == pz.reveal() and h <= 1 << (n_ - m_))
+        check(f"exact: queried only bits 0..m-1, once each (n={n_}, m={m_})",
+              calls == list(range(m_)) and q == m_)
+        check(f"exact: learned bits equal oracle answers (n={n_}, m={m_})",
+              known == pz.reveal() & ((1 << m_) - 1))
+
+    def must_not_call(bit, val):
+        raise AssertionError("oracle called")
+
+    pz = Puzzle(10, 3)
+    f, _, q, _ = solve_classical(pz.salt, pz.accept, must_not_call, 10, 0)
+    check("exact m=0: finds secret without calling the oracle", pz.check(f) and q == 0)
+
+    pz = Puzzle(10, 3)
+    try:
+        solve_classical(pz.salt, pz.accept, lambda b, v: True, 10, 10)
+        trusted = False
+    except NoWinner:
+        trusted = True
+    check("solver relies solely on oracle answers (lying oracle -> no win)", trusted)
+
+    # PoW mode.
+    pz = Puzzle(12, 4, pow_bits=6)
+    check("pow: target is 32 bytes with 6 leading zero bits",
+          isinstance(pz.target, bytes) and len(pz.target) == 32
+          and leading_zero_bits(pz.target) == 6)
+    check("pow: accept is digest <= target",
+          pz.accept(pz.target) and not pz.accept(
+              (int.from_bytes(pz.target, "big") + 1).to_bytes(32, "big")))
+    check("pow: some winner exists and oracle available",
+          pz.valid_count() > 0 and pz.has_oracle and pz.check(pz.reveal()))
+    for m_ in [0, 4, 8]:
+        calls = []
+
+        def spy2(bit, val, calls=calls):
+            calls.append(bit)
+            return pz.verify(bit, val)
+
+        f, h, q, known = solve_classical(pz.salt, pz.accept, spy2, 12, m_)
+        dig = salted_sha256(pz.salt, f, 12)
+        check(f"pow: winner has >= 6 leading zero bits (m={m_})",
+              leading_zero_bits(dig) >= 6 and pz.check(f))
+        check(f"pow: hashes <= 2^(n-m) and queries == m (m={m_})",
+              h <= 1 << (12 - m_) and q == m_ and calls == list(range(m_)))
+        check(f"pow: learned bits equal planted nonce bits (m={m_})",
+              known == pz.reveal() & ((1 << m_) - 1))
+
+    # Large n: 32-bit nonce, sampled planting, basis backend, budget.
+    big = Puzzle(32, 2, pow_bits=10)
+    check("n=32 pow: referee plants a winner by sampling", big.has_oracle
+          and big.valid_count() is None and big.check(big.reveal()))
+    f, h, q, known = solve_quantum(big.salt, big.accept, big.verify, 32, 22,
+                                   backend="basis")
+    check("n=32 pow: m=22 leaked, walks <= 2^10 and wins",
+          big.check(f) and h <= 1 << 10 and known == big.reveal() & ((1 << 22) - 1))
+
+    # Your external target: a PoW threshold no 2^n space can meet.
+    T = "00000000000000000000657059b7bc67df704951dfc9113cbe19fe20b3ff3dee"
+    ext = Puzzle(10, 1, target_hex=T)
+    check("target hex becomes 32 bytes and round-trips",
+          isinstance(ext.target, bytes) and ext.target.hex() == T)
+    check("target has 81 leading zero bits", leading_zero_bits(ext.target) == 81)
+    check("target needs about 2^81.3 hashes",
+          abs(log2_hashes_to_win(ext.target) - 81.3) < 0.1)
+    check("target: no winner in 2^10 and no oracle",
+          ext.valid_count() == 0 and not ext.has_oracle)
+    try:
+        solve_classical(ext.salt, ext.accept, must_not_call, 10, 0)
+        nf = False
+    except NoWinner:
+        nf = True
+    check("target: solver finds no winner without calling any oracle", nf)
+    try:
+        solve_classical(ext.salt, ext.accept, must_not_call, 10, 0, budget=5)
+        bx = False
+    except BudgetExhausted:
+        bx = True
+    check("classical budget=5 raises BudgetExhausted", bx)
+    seen_steps = []
+    try:
+        solve_quantum(ext.salt, ext.accept, must_not_call, 10, 0, backend="basis",
+                      budget=5, on_step=lambda *r: seen_steps.append(r[0]))
+        bq = False
+    except BudgetExhausted:
+        bq = True
+    check("quantum walk budget=5 stops after exactly 5 hashes",
+          bq and seen_steps == [0, 1, 2, 3, 4])
+    for bad in ["abc", "z" * 64, T[:-1]]:
+        try:
+            Puzzle(10, 1, target_hex=bad)
+            rejected = False
+        except ValueError:
+            rejected = True
+        check(f"bad target rejected ({bad[:6]}...)", rejected)
+    check("human_duration formats", human_duration(30) == "30.0 seconds"
+          and "years" in human_duration(1e12))
+
+    # Quantum execution (needs qiskit).
+    if not have_qiskit():
+        print("SKIP: qiskit not installed; statevector checks not run")
+    else:
+        for label, mk in [("exact", lambda n_: Puzzle(n_, 5)),
+                          ("pow", lambda n_: Puzzle(n_, 5, pow_bits=5))]:
+            for n_, m_ in [(8, 0), (8, 4), (10, 6)]:
+                pz = mk(n_)
+                f, h, q, known = solve_quantum(pz.salt, pz.accept, pz.verify,
+                                               n_, m_, backend="statevector")
+                cseq = list(gray_walk(known, [1 << b for b in range(m_, n_)]))
+                qseq = [c for c, _ in quantum_gray_walk(n_, m_, known, "statevector")]
+                bseq = [c for c, _ in quantum_gray_walk(n_, m_, known, "basis")]
+                check(f"{label}: statevector == classical gray_walk "
+                      f"(n={n_}, m={m_})", qseq == cseq)
+                check(f"{label}: statevector == basis backend (n={n_}, m={m_})",
+                      qseq == bseq)
+                check(f"{label}: quantum walk finds a valid nonce (n={n_}, m={m_})",
+                      pz.check(f) and h <= 1 << (n_ - m_))
+                ops = build_walk_circuit(n_, m_, known).count_ops()
+                check(f"{label}: X count = formula (n={n_}, m={m_})",
+                      ops.get("x", 0) == x_gate_count(n_, m_, known))
+
+    print("\nAll self-tests passed." if not failures
+          else f"\n{failures} test(s) FAILED.")
+    return 1 if failures else 0
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Quantum-circuit Gray-code skip-XOR PoW demo (simulation only)")
+    p.add_argument("--n", type=int, default=10, help=f"nonce width in bits (1..{MAX_N})")
+    p.add_argument("--m", type=int, default=4,
+                   help="bits leaked by the oracle (ignored if no oracle exists)")
+    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--salt", default="toy-demo", help="text prepended to the nonce")
+    p.add_argument("--rows", type=int, default=40,
+                   help="hash rows to print (0 = all); the last row is always shown")
+    p.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
+                   help=f"max hashes (default {DEFAULT_BUDGET:,}; 0 = unlimited)")
+    p.add_argument("--backend", choices=["auto", "statevector", "basis"],
+                   default="auto")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--pow", type=int, metavar="D",
+                   help="PoW: win with at least D leading zero bits")
+    g.add_argument("--target", metavar="HEX",
+                   help="PoW: win if digest <= this 64-hex-char target")
+    p.add_argument("--selftest", action="store_true")
+    args = p.parse_args()
+
+    if not 1 <= args.n <= MAX_N:
+        p.error(f"--n must be between 1 and {MAX_N}")
+    if args.pow is not None and not 0 <= args.pow <= 255:
+        p.error("--pow must be between 0 and 255")
+    if args.backend == "statevector" and args.n > STATEVECTOR_MAX_QUBITS:
+        p.error(f"--backend statevector supports --n up to {STATEVECTOR_MAX_QUBITS}")
+
+    sys.exit(cmd_selftest() if args.selftest else cmd_single(args))
+
+
+if __name__ == "__main__":
+    main()

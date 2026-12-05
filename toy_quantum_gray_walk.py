@@ -824,8 +824,8 @@ def cmd_selftest():
 def main():
     p = argparse.ArgumentParser(
         description="Quantum-circuit Gray-code skip-XOR PoW demo (simulation only)")
-    p.add_argument("--n", type=int, default=10, help=f"nonce width in bits (1..{MAX_N})")
-    p.add_argument("--m", type=int, default=4,
+    p.add_argument("--n", type=int, default=25, help=f"nonce width in bits (1..{MAX_N})")
+    p.add_argument("--m", type=int, default=25,
                    help="bits leaked by the oracle (ignored if no oracle exists)")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--salt", default="toy-demo", help="text prepended to the nonce")
@@ -834,8 +834,8 @@ def main():
     p.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
                    help=f"max hashes (default {DEFAULT_BUDGET:,}; 0 = unlimited)")
     p.add_argument("--backend", choices=["auto", "statevector", "basis", "aer", "stabilizer"],
-                   default="auto")
-    p.add_argument("--device", choices=["GPU", "CPU"], default="GPU",
+                   default="aer")
+    p.add_argument("--device", choices=["GPU", "CPU"], default="CPU",
                    help="Aer device (only used with --backend aer)")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--pow", type=int, metavar="D",

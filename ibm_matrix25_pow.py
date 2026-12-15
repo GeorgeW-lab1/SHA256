@@ -288,6 +288,40 @@ def physical_layout(backend, explicit=None):
     raise RuntimeError('No connected 25-qubit subset')
 
 
+def transpile_fixed(qc, backend, selected):
+    """Route on a compact induced hardware target, then embed in device wires."""
+    from qiskit import QuantumCircuit
+    from qiskit.transpiler import Target
+    from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+    original = backend.target
+    index = {physical: local for local, physical in enumerate(selected)}
+    target = Target(num_qubits=len(selected), dt=original.dt)
+    for name in original.operation_names:
+        op = original.operation_from_name(name)
+        properties = original[name]
+        if None in properties:
+            target.add_instruction(op, name=name)
+            continue
+        restricted = {tuple(index[q] for q in wires): prop
+                      for wires, prop in properties.items()
+                      if all(q in index for q in wires)}
+        if restricted:
+            target.add_instruction(op, restricted, name=name)
+    compact = generate_preset_pass_manager(
+        target=target, optimization_level=0,
+        initial_layout=list(range(len(selected))), seed_transpiler=599).run(qc)
+    if compact.num_qubits != len(selected):
+        raise RuntimeError('Unexpected compact circuit width; no job submitted.')
+    # Device-width ISA circuit; all other physical wires remain idle.
+    isa = QuantumCircuit(backend.num_qubits, name=compact.name)
+    for reg in compact.cregs:
+        isa.add_register(reg)
+    if len(isa.clbits) != len(compact.clbits):
+        raise RuntimeError('Unexpected classical register layout; no job submitted.')
+    isa.compose(compact, qubits=selected, clbits=list(isa.clbits), inplace=True)
+    return isa
+
+
 def verify_footprint(circuit, selected):
     """Check actual routed instructions, including nested control flow."""
     active=set()
@@ -415,8 +449,7 @@ def main():
     backend=service.backend(a.device) if a.device else service.least_busy(operational=True,simulator=False,min_num_qubits=25)
     selected=physical_layout(backend,a.physical_qubits)
     print(f'Fixed physical qubits: {selected}',flush=True)
-    isa=generate_preset_pass_manager(backend=backend,optimization_level=0,
-        initial_layout=selected,seed_transpiler=599).run(qc)
+    isa=transpile_fixed(qc,backend,selected)
     active=verify_footprint(isa,selected)
     print(f'Physical footprint verified: {sorted(active)}; instructions={len(isa.data)}',flush=True)
     from qiskit import qpy

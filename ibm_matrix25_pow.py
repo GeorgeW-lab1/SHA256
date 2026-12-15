@@ -182,19 +182,24 @@ def main():
     p.add_argument('--build-only',action='store_true'); p.add_argument('--submit',action='store_true')
     a=p.parse_args()
     if not (0<=a.start<2**64 and 1<=a.bits<=256 and a.shots>0 and 0<=a.ppm<=1e6 and a.events>=0): p.error('invalid parameters')
+    print(f"difficulty={a.bits} leading zero bits | target: hash < 0x{2**(256-a.bits):064x} | nonce={a.start}",flush=True)
     data=a.message.encode()+b'\0'+a.start.to_bytes(8,'big')
     if a.diagnostic:
         E=Engine('basis',0,a.events); E.add_width=a.add_width
-        valid=E.target(hash_prefix(E,data,a.bits),a.bits)
+        digest=hash_prefix(E,data,256)
+        valid=E.target(digest,a.bits)
+        print("hash="+format(int("".join(map(str,digest)),2),"064x"))
         print(f'nonce={a.start} valid={valid} tiles={E.calls} (classical gate diagnostic)')
         if a.audit:
             import hashlib
             expected=int(int.from_bytes(hashlib.sha256(data).digest(),'big') < 2**(256-a.bits))
+            assert int("".join(map(str,digest)),2)==int.from_bytes(hashlib.sha256(data).digest(),"big")
             assert valid==expected
-            print('target audit: True')
+            print(f'expected validity={expected}; target audit: True')
         return
     E=Dynamic(a.add_width,a.ppm,a.events)
-    prefix=hash_prefix(E,data,a.bits); valid=E.target(prefix,a.bits)
+    digest=hash_prefix(E,data,256); valid=E.target(digest,a.bits)
+    E.export("digest",list(reversed(digest)))
     E.export('valid',[valid])
     if a.ppm: E.export('parity',E.run({},[],[24],True))
     qc=E.qc
@@ -212,11 +217,16 @@ def main():
     print('Job ID:',job.job_id(),flush=True)
     r=job.result()[0].data
     expected=None
+    expected_hash=None
     if a.audit:
         import hashlib
         expected=int(int.from_bytes(hashlib.sha256(data).digest(),'big') < 2**(256-a.bits))
-    for i,v in enumerate(r.valid.get_bitstrings()):
-        print(f'shot={i} nonce={a.start} valid={v}')
-        if expected is not None: print('target audit:',int(v)==expected)
+        expected_hash=hashlib.sha256(data).hexdigest()
+    for i,(v,h) in enumerate(zip(r.valid.get_bitstrings(),r.digest.get_bitstrings())):
+        measured_hash=format(int(h,2),"064x")
+        print(f"hash={measured_hash}")
+        if expected_hash is not None: print(f"audit_hash={expected_hash} hash_match={measured_hash==expected_hash}")
+        print(f'shot={i} nonce={a.start} bits={a.bits} valid={v}')
+        if expected is not None: print(f'expected validity={expected}; target audit: {int(v)==expected}')
     if a.ppm: print('parity counts:',r.parity.get_counts())
 if __name__=='__main__': main()

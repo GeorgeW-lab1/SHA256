@@ -1,8 +1,9 @@
-"""25-qubit tiled SHA-256. External measured Boolean matrix; NOT coherent.
-Aer is default. --backend basis is a classical gate-logic diagnostic only.
+"""Experimental single-job dynamic SHA256. Requires ibm_matrix25_shallow.py.
+No classical hash computation except optional audit. Not hardware validated.
 """
 import argparse, math, time
 from collections import Counter
+from functools import lru_cache
 
 def decode(counts, width):
     total=sum(counts.values())
@@ -14,7 +15,6 @@ MASK=(1<<32)-1
 K=[int(x,16) for x in '''428a2f98 71374491 b5c0fbcf e9b5dba5 3956c25b 59f111f1 923f82a4 ab1c5ed5 d807aa98 12835b01 243185be 550c7dc3 72be5d74 80deb1fe 9bdc06a7 c19bf174 e49b69c1 efbe4786 0fc19dc6 240ca1cc 2de92c6f 4a7484aa 5cb0a9dc 76f988da 983e5152 a831c66d b00327c8 bf597fc7 c6e00bf3 d5a79147 06ca6351 14292967 27b70a85 2e1b2138 4d2c6dfc 53380d13 650a7354 766a0abb 81c2c92e 92722c85 a2bfe8a1 a81a664b c24b8b70 c76c51a3 d192e819 d6990624 f40e3585 106aa070 19a4c116 1e376c08 2748774c 34b0bcb5 391c0cb3 4ed8aa4a 5b9cca4f 682e6ff3 748f82ee 78a5636f 84c87814 8cc70208 90befffa a4506ceb bef9a3f7 c67178f2'''.split()]
 IV=[int(x,16) for x in '6a09e667 bb67ae85 3c6ef372 a54ff53a 510e527f 9b05688c 1f83d9ab 5be0cd19'.split()]
 
-from functools import lru_cache
 
 def mobius(fn):
     a=[fn(*[(s>>i)&1 for i in range(3)]) for s in range(8)]
@@ -138,58 +138,72 @@ def hash_matrix(E,data):
         state=[A(t,u),a,b,c,A(d,t),e,f,g]
     return [bit for r,v in zip(state,IV) for bit in reversed(A(r,word(v)))]
 
+
+class Dynamic(Engine):
+    def __init__(self, width, ppm, events):
+        from qiskit import QuantumCircuit, ClassicalRegister
+        self.qc=QuantumCircuit(25); self.CR=ClassicalRegister
+        self.add_width=width; self.calls=0; self.gates=0
+        self.q=(1-(1-2*ppm/1e6)**events)/2
+    def run(self, inputs, gates, outputs, probability=False):
+        self.calls+=1
+        used=sorted(set(inputs)|set(outputs)|{r for g in gates for r in g[1:]})
+        self.qc.reset(used)
+        for i,v in inputs.items():
+            if isinstance(v,int):
+                if v: self.qc.x(i)
+            else:
+                with self.qc.if_test((v,1)):
+                    self.qc.x(i)
+        for op,*r in gates: getattr(self.qc,op)(*r)
+        if probability: self.qc.ry(2*math.asin(math.sqrt(self.q)),24)
+        reg=self.CR(len(outputs),f't{self.calls}')
+        self.qc.add_register(reg)
+        self.qc.measure(outputs,reg)
+        return list(reg)
+    def export(self, name, refs):
+        reg=self.CR(len(refs),name); self.qc.add_register(reg)
+        for i,v in enumerate(refs):
+            self.qc.reset(0)
+            if isinstance(v,int):
+                if v: self.qc.x(0)
+            else:
+                with self.qc.if_test((v,1)): self.qc.x(0)
+            self.qc.measure(0,reg[i])
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--message',default='georgeW2026'); p.add_argument('--bits',type=int,default=8)
-    p.add_argument('--start',type=lambda x:int(x,0),default=0); p.add_argument('--limit',type=int,default=1)
-    p.add_argument('--backend',choices=['aer','basis','ibm'],default='aer'); p.add_argument('--audit',action='store_true'); p.add_argument('--keep-going',action='store_true')
+    p.add_argument('--message',default='georgeW2026'); p.add_argument('--start',type=lambda x:int(x,0),default=599)
+    p.add_argument('--bits',type=int,default=8); p.add_argument('--shots',type=int,default=1)
+    p.add_argument('--add-width',type=int,choices=range(1,6),default=5)
     p.add_argument('--ppm',type=float,default=0); p.add_argument('--events',type=int,default=250624)
-    p.add_argument('--device'); p.add_argument('--instance'); p.add_argument('--shots',type=int,default=101)
-    p.add_argument('--allow-full-hardware',action='store_true')
-    p.add_argument('--hardware-probe',action='store_true')
-    p.add_argument("--confidence",type=float,default=0.65)
-    p.add_argument("--retries",type=int,default=2)
-    p.add_argument('--add-width',type=int,choices=range(1,6),default=1)
-    p.add_argument('--max-jobs',type=int,default=100)
-    p.add_argument('--adder-probe',action='store_true')
+    p.add_argument('--device'); p.add_argument('--instance'); p.add_argument('--audit',action='store_true')
+    p.add_argument('--build-only',action='store_true'); p.add_argument('--submit',action='store_true')
     a=p.parse_args()
-    if a.max_jobs<1: p.error('max-jobs must be positive')
-    if not 0.5<a.confidence<=1 or a.retries<0: p.error("invalid confidence or retries")
-    if a.shots<1: p.error('shots must be positive')
-    if a.backend=='ibm' and not (a.allow_full_hardware or a.hardware_probe or a.adder_probe):
-        p.error('Full hardware search requires --allow-full-hardware; thousands of paid jobs may result. Use --hardware-probe first.')
-    if not 1<=a.bits<=256 or not 0<=a.ppm<=1e6 or a.events<0 or a.limit<1 or a.start<0 or a.start+a.limit>2**64: p.error('invalid parameters')
-    E=Engine(a.backend,a.ppm,a.events,a.device,a.shots,a.instance,a.confidence,a.retries)
-    E.add_width=a.add_width; E.max_jobs=a.max_jobs
-    if a.adder_probe:
-        # Test the same full-adder gates used by the hash, all eight inputs.
-        for x in (0,1):
-            for y in (0,1):
-                for c in (0,1):
-                    g=[('cx',1,3),('cx',2,3),('ccx',1,2,4),('ccx',0,3,4),('cx',0,3)]
-                    got=E.run({0:c,1:x,2:y},g,[3,4])
-                    expected=[(x+y+c)%2,(x+y+c)//2]
-                    print(f'adder {x}{y}{c}: {got} expected={expected}',flush=True)
-                    if got!=expected: raise RuntimeError('Adder probe failed')
-        return
-    if a.hardware_probe:
-        if a.backend!='ibm': p.error('probe requires --backend ibm')
-        for kind in ('ch','maj'):
-            observed=E.logic(kind,[0,1,1,0,1],[1,0,1,0,1],[1,1,0,0,1])
-            print(kind,observed,flush=True)
-        print('Expected CH: [1,0,1,0,1]; MAJ: [1,1,1,0,1]')
-        return
-    t=time.perf_counter(); found=0
-    for count,nonce in enumerate(range(a.start,a.start+a.limit),1):
-        data=a.message.encode()+b'\0'+nonce.to_bytes(8,'big'); d=hash_matrix(E,data); valid=E.target(d,a.bits)
-        digest=''.join(str(v) for v in d); hx=f'{int(digest,2):064x}'
+    if not (0<=a.start<2**64 and 1<=a.bits<=256 and a.shots>0 and 0<=a.ppm<=1e6 and a.events>=0): p.error('invalid parameters')
+    data=a.message.encode()+b'\0'+a.start.to_bytes(8,'big')
+    E=Dynamic(a.add_width,a.ppm,a.events)
+    digest=hash_matrix(E,data); valid=E.target(digest,a.bits)
+    E.export('digest',list(reversed(digest))); E.export('valid',[valid])
+    if a.ppm: E.export('parity',E.run({},[],[24],True))
+    qc=E.qc
+    print(f'logical qubits={qc.num_qubits} classical bits={qc.num_clbits} tiles={E.calls} instructions={len(qc.data)}',flush=True)
+    if a.build_only or not a.submit: return
+    from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2
+    from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+    service=QiskitRuntimeService(**({'instance':a.instance} if a.instance else {}))
+    backend=service.backend(a.device) if a.device else service.least_busy(operational=True,simulator=False,min_num_qubits=25)
+    print('Transpiling for',backend.name,flush=True)
+    isa=generate_preset_pass_manager(backend=backend,optimization_level=1).run(qc)
+    sampler=SamplerV2(mode=backend)
+    # Exactly one submission; no retries or classical fallback.
+    job=sampler.run([isa],shots=a.shots)
+    print('Job ID:',job.job_id(),flush=True)
+    r=job.result()[0].data
+    for i,(h,v) in enumerate(zip(r.digest.get_bitstrings(),r.valid.get_bitstrings())):
+        hx=f'{int(h,2):064x}'; print(f'shot={i} nonce={a.start} hash={hx} valid={v}')
         if a.audit:
             import hashlib
-            assert hx==hashlib.sha256(data).hexdigest()
-            assert valid==(int(hx,16)<2**(256-a.bits))
-        parity=E.run({},[],[24],True)[0] if a.ppm else 0
-        found+=valid
-        print(f'nonce={nonce} hash={hx} valid={valid} parity={parity} | {count/(time.perf_counter()-t):.4f} H/s | tiles={E.calls}',flush=True)
-        if valid and not a.keep_going: break
-    print(f'backend={a.backend} proofs={found} gates={E.gates} tiles={E.calls} q={E.q:.9f}')
+            expected=hashlib.sha256(data).hexdigest()
+            print('audit:',hx==expected and int(v)==int(int(expected,16)<2**(256-a.bits)))
 if __name__=='__main__': main()

@@ -1,5 +1,6 @@
-"""25-qubit tiled SHA-256. External measured Boolean matrix; NOT coherent.
-Aer is default. --backend basis is a classical gate-logic diagnostic only.
+"""One irreversible dynamic SHA-256 circuit, 25 fixed physical qubits.
+Intermediate measurement/reset/feed-forward are intentional. No coherent oracle.
+Hardware acceptance and million-shot execution are not guaranteed.
 """
 import argparse, math, time
 from collections import Counter
@@ -152,7 +153,9 @@ class Dynamic(Engine):
         self.q=(1-(1-2*ppm/1e6)**events)/2
     def run(self, inputs, gates, outputs, probability=False):
         self.calls+=1
+        begin=len(self.qc.data)
         used=sorted(set(inputs)|set(outputs)|{r for g in gates for r in g[1:]})
+        self.qc.barrier(*range(25))
         self.qc.reset(used)
         for i,v in inputs.items():
             if isinstance(v,int):
@@ -165,6 +168,11 @@ class Dynamic(Engine):
         reg=self.CR(len(outputs),f't{self.calls}')
         self.qc.add_register(reg)
         self.qc.measure(outputs,reg)
+        if getattr(self, 'draw_tile', None)==self.calls:
+            # Preserve the actual operations, including conditional reloads.
+            self.preview=self.qc.copy_empty_like()
+            for instruction in self.qc.data[begin:]:
+                self.preview.append(instruction.operation, instruction.qubits, instruction.clbits)
         return list(reg)
     def export(self, name, refs):
         reg=self.CR(len(refs),name); self.qc.add_register(reg)
@@ -176,6 +184,148 @@ class Dynamic(Engine):
                 with self.qc.if_test((v,1)): self.qc.x(0)
             self.qc.measure(0,reg[i])
 
+def show_circuit_atlas():
+    """Display logical gate schematics and the execution architecture."""
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(2, 2, figsize=(13, 8))
+    def panel(ax, title, wires, gates, measured):
+        ax.set_title(title, fontweight='bold'); ax.axis('off')
+        end=len(gates)+1
+        for i, name in enumerate(wires):
+            ax.plot([0,end+.5], [i,i], color='gray', lw=1)
+            ax.text(-.2,i,name,ha='right',va='center')
+        for j, (controls,target) in enumerate(gates,1):
+            ax.plot([j,j],[min(*controls,target),max(*controls,target)],color='teal')
+            ax.scatter([j]*len(controls),controls,color='teal',s=35,zorder=3)
+            ax.scatter([j],[target],facecolors='white',edgecolors='teal',s=220,zorder=3)
+            ax.text(j,target,'+',ha='center',va='center',color='teal',fontsize=15,zorder=4)
+        for i in measured:
+            ax.text(end,i,'M',ha='center',va='center',bbox=dict(boxstyle='round',fc='white',ec='gray'))
+        ax.set_xlim(-1.5,end+.8); ax.set_ylim(len(wires)-.4,-.6)
+    panel(axes[0,0],'Choose: z XOR x(y XOR z)', ['x','y','z','t = 0','u = 0'], [([1],3),([2],3),([2],4),([0,3],4)],[4])
+    panel(axes[0,1],'Majority: yz XOR x(y XOR z)', ['x','y','z','t = 0','u = 0'], [([1],3),([2],3),([1,2],4),([0,3],4)],[4])
+    panel(axes[1,0],'Full adder: sum and carry', ['Carry in','x','y','Sum = 0','Carry = 0'], [([1],3),([2],3),([1,2],4),([0,3],4),([0],3)],[3,4])
+    ax=axes[1,1]; ax.axis('off'); ax.set_title('25-qubit SHA-256 architecture',fontweight='bold')
+    labels=['Hadamard nonce generator (64 bits)','Message schedule W0–W63','64 rounds: CH, MAJ, XOR, ADD','Final digest: 256 bits','PoW target comparator']
+    for i,label in enumerate(labels):
+        y=.9-i*.19
+        ax.text(.42,y,label,ha='center',va='center',transform=ax.transAxes,bbox=dict(boxstyle='round,pad=.5',fc='#e5f5f3',ec='teal'))
+        if i<4: ax.annotate('',xy=(.42,y-.14),xytext=(.42,y-.05),xycoords='axes fraction',arrowprops=dict(arrowstyle='->'))
+    ax.text(.98,.52,'Measure / store / reload\nbetween tiles',ha='right',va='center',fontsize=9,transform=ax.transAxes)
+    fig.suptitle('Logical quantum circuit atlas — before transpilation',fontsize=16)
+    fig.tight_layout(); fig.savefig('sha256_circuit_atlas.png',dpi=180,bbox_inches='tight')
+    print('Saved sha256_circuit_atlas.png',flush=True)
+    plt.show(); plt.close(fig)
+
+
+class CircuitView(Engine):
+    """Record the same logical tiles as Dynamic, without requiring Qiskit."""
+    def __init__(self,width):
+        self.add_width=width; self.calls=0; self.ops=[]
+    def run(self,inputs,gates,outputs,probability=False):
+        self.calls+=1
+        used=sorted(set(inputs)|set(outputs)|{r for g in gates for r in g[1:]})
+        self.ops.append(['barrier',list(range(25)),f'Tile {self.calls}'])
+        self.ops.append(['reset',used,''])
+        for i,v in inputs.items():
+            if isinstance(v,int):
+                if v: self.ops.append(['x',[i],''])
+            else: self.ops.append(['if',[i],v])
+        for op,*r in gates: self.ops.append([op,r,''])
+        refs=[f't{self.calls}[{i}]' for i in range(len(outputs))]
+        for q,r in zip(outputs,refs): self.ops.append(['measure',[q],r])
+        return refs
+    def export(self,name,refs):
+        for i,v in enumerate(refs):
+            self.ops.append(['reset',[0],name])
+            if isinstance(v,int):
+                if v: self.ops.append(['x',[0],''])
+            else: self.ops.append(['if',[0],v])
+            self.ops.append(['measure',[0],f'{name}[{i}]'])
+
+def show_full_circuit(prefix,bits,width):
+    import json, webbrowser
+    from pathlib import Path
+    e=CircuitView(width); refs=[]
+    for size in (25,25,14): refs.extend(e.run({},[('h',i) for i in range(size)],list(range(size))))
+    digest=hash_prefix(e,prefix+bytes(8),256,refs)
+    valid=e.target(digest,bits)
+    e.export('nonce',refs); e.export('digest',list(reversed(digest))); e.export('valid',[valid])
+    html='''<!doctype html><meta charset="utf-8"><title>Complete SHA-256 circuit</title>
+<style>body{background:#101820;color:#e5eef5;font:14px system-ui;margin:16px}canvas{width:100%;height:690px;border:1px solid #506070}input[type=range]{width:65%}button,input{margin:6px} </style>
+<h2>SHA-256 | continuous 25-qubit logical circuit</h2><p>H = Hadamard · R = reset · M = measurement · X? = classical conditional X · dots and plus = controlled gates. Classical register references are shown below each operation.</p>
+<button id="prev">Previous</button><button id="next">Next</button><input id="pos" type="range" min="0" value="0"><input id="jump" type="number" min="0" value="0"><button id="go">Go to operation</button><p id="status"></p><canvas id="c"></canvas>
+<script>const ops=DATA; const c=document.getElementById('c'),ctx=c.getContext('2d'),p=document.getElementById('pos'),j=document.getElementById('jump');let start=0,N=1; p.max=ops.length-1;j.max=p.max;
+function draw(){c.width=Math.max(500,c.clientWidth);c.height=690;const w=c.width,dx=92,y=q=>45+q*24;N=Math.max(1,Math.floor((w-70)/dx));ctx.fillStyle='#101820';ctx.fillRect(0,0,w,690);ctx.font='11px monospace';for(let q=0;q<25;q++){ctx.fillStyle='#c8d7e2';ctx.fillText('q'+q,8,y(q)+4);ctx.strokeStyle='#405564';ctx.beginPath();ctx.moveTo(38,y(q));ctx.lineTo(w,y(q));ctx.stroke();}for(let k=0;k<N&&start+k<ops.length;k++){let [op,r,label]=ops[start+k],x=75+k*dx;ctx.fillStyle='#aabac6';ctx.fillText(String(start+k),x-20,16);ctx.strokeStyle='#5eead4';ctx.fillStyle='#5eead4';if(op==='cx'||op==='ccx'){ctx.beginPath();ctx.moveTo(x,y(Math.min(...r)));ctx.lineTo(x,y(Math.max(...r)));ctx.stroke();for(const q of r.slice(0,-1)){ctx.beginPath();ctx.arc(x,y(q),4,0,7);ctx.fill();}let yy=y(r[r.length-1]);ctx.beginPath();ctx.arc(x,yy,8,0,7);ctx.moveTo(x-7,yy);ctx.lineTo(x+7,yy);ctx.moveTo(x,yy-7);ctx.lineTo(x,yy+7);ctx.stroke();}else{for(const q of r){let yy=y(q);ctx.fillStyle='#183b43';ctx.fillRect(x-12,yy-9,24,18);ctx.strokeRect(x-12,yy-9,24,18);ctx.fillStyle='#e5eef5';ctx.fillText(({reset:'R',measure:'M',if:'X?',h:'H',x:'X'})[op]||op,x-8,yy+4);}}if(label){ctx.fillStyle='#fbbf24';ctx.fillText(label,x-30,650);}}p.value=start;j.value=start;document.getElementById('status').textContent=`Operations ${start+1}–${Math.min(start+N,ops.length)} of ${ops.length} | one continuous circuit`;}
+function set(v){start=Math.max(0,Math.min(ops.length-1,Number(v)||0));draw();}p.oninput=()=>set(p.value);document.getElementById('go').onclick=()=>set(j.value);document.getElementById('prev').onclick=()=>set(start-N);document.getElementById('next').onclick=()=>set(start+N);window.onresize=draw;draw();</script>'''
+    path=Path('sha256_complete_circuit.html').resolve(); path.write_text(html.replace('DATA',json.dumps(e.ops,separators=(',',':'))),encoding='utf-8')
+    print(f'Saved {path} | {e.calls} tiles | {len(e.ops)} displayed operations',flush=True)
+    webbrowser.open(path.as_uri())
+
+
+def physical_layout(backend, explicit=None):
+    """Select a connected set, or validate the requested set."""
+    from collections import deque
+    graph={i:set() for i in range(backend.num_qubits)}
+    for u,v in backend.coupling_map.get_edges():
+        graph[u].add(v); graph[v].add(u)
+    def walk(start,allowed):
+        seen={start}; queue=deque([start]); order=[]
+        while queue:
+            u=queue.popleft(); order.append(u)
+            for v in sorted(graph[u]&allowed-seen):
+                seen.add(v); queue.append(v)
+        return order
+    if explicit:
+        ids=[int(x) for x in explicit.split(',')]
+        if len(ids)!=25 or len(set(ids))!=25 or not set(ids)<=graph.keys():
+            raise ValueError('Specify 25 distinct valid physical IDs')
+        if len(walk(ids[0],set(ids)))!=25: raise ValueError('Physical IDs must form a connected set')
+        return ids
+    for start in graph:
+        order=walk(start,set(graph))
+        if len(order)>=25: return order[:25]
+    raise RuntimeError('No connected 25-qubit subset')
+
+
+def verify_footprint(circuit, selected):
+    """Check actual routed instructions, including nested control flow."""
+    active=set()
+    def visit(block, mapping):
+        for inst in block.data:
+            ids=[mapping[block.find_bit(q).index] for q in inst.qubits]
+            active.update(ids)
+            for child in getattr(inst.operation,'blocks',()):
+                visit(child,ids)
+    visit(circuit,list(range(circuit.num_qubits)))
+    if not active<=set(selected):
+        raise RuntimeError(f'Routing left fixed footprint: {sorted(active-set(selected))}. Try another --physical-qubits layout. No job submitted.')
+    return active
+
+
+def physical_view(circuit, selected):
+    """Export actual routed gate sequence, including nested feedback blocks."""
+    import json
+    from pathlib import Path
+    ops=[]
+    def visit(block,mapping,depth=0):
+        for inst in block.data:
+            ids=[mapping[block.find_bit(q).index] for q in inst.qubits]
+            op=inst.operation
+            ops.append([depth,op.name,ids,str(getattr(op,'condition',None))])
+            for child in getattr(op,'blocks',()): visit(child,ids,depth+1)
+    visit(circuit,list(range(circuit.num_qubits)))
+    html="""<!doctype html><meta charset=utf-8><title>Physical SHA256 circuit</title>
+    <style>body{font:14px system-ui;background:#101820;color:#eee}canvas{width:100%;height:700px}input{width:65%}</style>
+    <h2>Actual transpiled physical circuit — fixed 25 wires</h2><p>Measurement, reset and conditional blocks are retained. Nested gates are indented in the labels.</p>
+    <button onclick=move(-1)>Previous</button><button onclick=move(1)>Next</button><input id=p type=range min=0 value=0><p id=s></p><canvas id=c></canvas>
+    <script>const ops=OPS,ids=IDS;let start=0,n=1; p.max=ops.length-1;
+    function draw(){c.width=Math.max(500,c.clientWidth);c.height=700;let g=c.getContext('2d'),y=q=>40+ids.indexOf(q)*25;n=Math.max(1,Math.floor((c.width-65)/100));g.font='11px monospace';for(let q of ids){g.fillStyle='#eee';g.fillText('p'+q,3,y(q));g.strokeStyle='#526474';g.beginPath();g.moveTo(45,y(q));g.lineTo(c.width,y(q));g.stroke();}for(let k=0;k<n&&start+k<ops.length;k++){let [d,o,r,cond]=ops[start+k],x=90+k*100;g.fillStyle='#ddd';g.fillText(start+k,x-20,12);g.strokeStyle='#5eead4';if(r.length){g.beginPath();g.moveTo(x,Math.min(...r.map(y)));g.lineTo(x,Math.max(...r.map(y)));g.stroke();}for(let q of r){g.fillStyle='#183b43';g.fillRect(x-24,y(q)-10,48,20);g.strokeRect(x-24,y(q)-10,48,20);g.fillStyle='#eee';g.fillText(o.slice(0,8),x-22,y(q)+4);}g.fillStyle='#fbbf24';g.fillText(' '.repeat(d)+o,x-30,675);}p.value=start;s.textContent=`Operations ${start+1}–${Math.min(start+n,ops.length)} of ${ops.length}`;}
+    function move(d){start=Math.max(0,Math.min(ops.length-1,start+d*n));draw()}p.oninput=()=>{start=+p.value;draw()};onresize=draw;draw();</script>"""
+    path=Path('sha256_physical.html').resolve();path.write_text(html.replace('OPS',json.dumps(ops)).replace('IDS',json.dumps(selected)),encoding='utf-8')
+    print(f'Actual physical circuit viewer: {path}',flush=True)
+
+
 def main():
     import csv, random
     p=argparse.ArgumentParser(description="25-qubit SHA256 random nonce batch, one IBM job")
@@ -184,11 +334,23 @@ def main():
     p.add_argument('--bits',type=int,default=8)
     p.add_argument('--add-width',type=int,choices=range(1,6),default=5)
     p.add_argument('--device'); p.add_argument('--instance')
+    p.add_argument('--physical-qubits',help='25 comma-separated connected physical qubit IDs')
+    p.add_argument('--physical-build',action='store_true',help='Transpile, verify fixed physical footprint and export without submitting')
     p.add_argument('--audit',action='store_true'); p.add_argument('--diagnostic',action='store_true')
     p.add_argument('--build-only',action='store_true'); p.add_argument('--submit',action='store_true')
     p.add_argument('--output',default='nonce_results.csv'); p.add_argument('--all',action='store_true')
     p.add_argument('--seed',type=int,default=599,help='diagnostic random seed only')
+    p.add_argument('--draw', action='store_true', help='Display an actual circuit tile and save its text diagram')
+    p.add_argument('--draw-full', action='store_true', help='Export the entire circuit as QPY (large)')
+    p.add_argument('--tile', type=int, default=4, help='Tile to display, numbered from 1')
+    p.add_argument('--atlas', action='store_true', help='Open complete continuous circuit in browser without IBM access')
     a=p.parse_args()
+    if not (1<=a.bits<=256 and a.batch>0 and len(a.message.encode())+9<=55): p.error('invalid difficulty, batch or message length')
+    if a.atlas:
+        show_full_circuit(a.message.encode()+bytes(1),a.bits,a.add_width)
+        if not (a.submit or a.diagnostic or a.build_only or a.draw or a.draw_full or a.physical_build): return
+    if a.tile < 1: p.error('--tile must be positive')
+    if a.diagnostic and (a.draw or a.draw_full): p.error('Drawing requires circuit construction; use --build-only instead of --diagnostic')
     prefix=a.message.encode()+bytes(1)
     if not (1<=a.bits<=256 and a.batch>0 and len(prefix)+8<=55): p.error('invalid difficulty, batch or message length')
     target=1<<(256-a.bits)
@@ -218,6 +380,7 @@ def main():
                 yield i,n,format(int(''.join(map(str,d)),2),'064x'),E.target(d,a.bits)
         report(rows()); return
     E=Dynamic(a.add_width,0,0)
+    E.draw_tile=a.tile if a.draw else None
     refs=[]
     for size in (25,25,14):
         refs.extend(E.run({},[('h',i) for i in range(size)],list(range(size))))
@@ -227,12 +390,39 @@ def main():
     qc=E.qc
     print(f'qubits={qc.num_qubits} classical_bits={qc.num_clbits} tiles={E.calls} instructions={len(qc.data)}',flush=True)
     print(f'planned tile executions={E.calls*a.batch:,}; raw classical result lower bound={qc.num_clbits*a.batch/8/1e9:.3f} GB',flush=True)
-    if a.build_only or not a.submit: return
+    if a.draw:
+        if not hasattr(E,'preview'): p.error(f'--tile must be between 1 and {E.calls}')
+        diagram=str(E.preview.draw(output='text', fold=120, idle_wires=False))
+        print(f'\nActual circuit tile {a.tile}:\n{diagram}',flush=True)
+        with open('sha256_tile.txt','w',encoding='utf-8') as f: f.write(diagram+'\n')
+        try:
+            import matplotlib.pyplot as plt
+            fig=E.preview.draw(output='mpl',idle_wires=False,fold=30)
+            fig.savefig('sha256_tile.png',dpi=160,bbox_inches='tight')
+            print('Saved sha256_tile.png and sha256_tile.txt',flush=True)
+            plt.show()
+            plt.close(fig)
+        except ImportError as exc:
+            print(f'Graphical drawing unavailable: {exc}. Text diagram saved.',flush=True)
+    if a.draw_full:
+        from qiskit import qpy
+        with open('sha256_full.qpy','wb') as f: qpy.dump(qc,f)
+        print('Saved complete circuit to sha256_full.qpy',flush=True)
+    if a.build_only or not (a.submit or a.physical_build): return
     from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2
     from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
     service=QiskitRuntimeService(**({'instance':a.instance} if a.instance else {}))
     backend=service.backend(a.device) if a.device else service.least_busy(operational=True,simulator=False,min_num_qubits=25)
-    isa=generate_preset_pass_manager(backend=backend,optimization_level=1).run(qc)
+    selected=physical_layout(backend,a.physical_qubits)
+    print(f'Fixed physical qubits: {selected}',flush=True)
+    isa=generate_preset_pass_manager(backend=backend,optimization_level=0,
+        initial_layout=selected,seed_transpiler=599).run(qc)
+    active=verify_footprint(isa,selected)
+    print(f'Physical footprint verified: {sorted(active)}; instructions={len(isa.data)}',flush=True)
+    from qiskit import qpy
+    with open('sha256_physical.qpy','wb') as f: qpy.dump(isa,f)
+    physical_view(isa,selected)
+    if a.physical_build or not a.submit: return
     job=SamplerV2(mode=backend).run([isa],shots=a.batch)
     print('Job ID:',job.job_id(),flush=True)
     r=job.result()[0].data

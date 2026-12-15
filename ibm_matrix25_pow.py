@@ -25,7 +25,7 @@ def mobius(fn):
 
 class Engine:
     def __init__(self, backend, ppm, events, device=None, shots=1, instance=None, confidence=0.65, retries=2):
-        self.confidence=confidence; self.retries=retries; self.backend=backend; self.calls=0; self.gates=0; self.shots=shots; self.session=None
+        self.add_width=1; self.max_jobs=100; self.jobs=0; self.confidence=confidence; self.retries=retries; self.backend=backend; self.calls=0; self.gates=0; self.shots=shots; self.session=None
         self.q=-math.expm1(events*math.log1p(-2*ppm/1e6))/2 if ppm<500000 else (0.5 if ppm==500000 and events else (1-(1-2*ppm/1e6)**events)/2)
         if backend=='aer':
             from qiskit import QuantumCircuit
@@ -39,7 +39,7 @@ class Engine:
             service=QiskitRuntimeService(**({'instance':instance} if instance else {}))
             self.device=service.backend(device) if device else service.least_busy(operational=True, simulator=False, min_num_qubits=25)
             if self.device.num_qubits<25: raise ValueError('Need at least 25 physical qubits')
-            self.pm=generate_preset_pass_manager(backend=self.device, optimization_level=1)
+            self.pm=generate_preset_pass_manager(backend=self.device, optimization_level=3)
             self.sampler=SamplerV2(mode=self.device)
             print(f'IBM hardware: {self.device.name}; shots per tile: {shots}',flush=True)
         self.anf={k:mobius(f) for k,f in [('ch',lambda x,y,z:z^(x&(y^z))),('maj',lambda x,y,z:(x&y)^(z&(x^y)))]}
@@ -55,7 +55,8 @@ class Engine:
                 elif op=='cx': b[r[1]]^=b[r[0]]
                 else: b[r[2]]^=b[r[0]]&b[r[1]]
             return [b[i] for i in outputs]
-        qc=self.QC(25,len(outputs))
+        width=max([*inputs, *outputs, *(r for gate in gates for r in gate[1:])])+1
+        qc=self.QC(width,len(outputs))
         for i,v in inputs.items():
             if v: qc.x(i)
         for op,*r in gates: getattr(qc,op)(*r)
@@ -65,6 +66,8 @@ class Engine:
             isa=self.pm.run(qc)
             counts=Counter()
             for attempt in range(self.retries+1):
+                if self.jobs>=self.max_jobs: raise RuntimeError("Hardware job budget reached; stopping safely")
+                self.jobs+=1
                 result=self.sampler.run([isa],shots=1 if probability else self.shots).result()[0]
                 counts.update(result.data.c.get_counts())
                 if probability:
@@ -94,8 +97,8 @@ class Engine:
         return out
     def add(self,a,b):
         out=[]; carry=0
-        for start in range(0,32,5):
-            n=min(5,32-start); inp={0:carry}; g=[]; o=[]
+        for start in range(0,32,self.add_width):
+            n=min(self.add_width,32-start); inp={0:carry}; g=[]; o=[]
             # 1 + 4*n wires: x,y,sum,next carry; previous carry reused.
             for i in range(n):
                 x,y,s,c=range(1+4*i,5+4*i); prev=0 if i==0 else c-4
@@ -146,13 +149,29 @@ def main():
     p.add_argument('--hardware-probe',action='store_true')
     p.add_argument("--confidence",type=float,default=0.65)
     p.add_argument("--retries",type=int,default=2)
+    p.add_argument('--add-width',type=int,choices=range(1,6),default=1)
+    p.add_argument('--max-jobs',type=int,default=100)
+    p.add_argument('--adder-probe',action='store_true')
     a=p.parse_args()
+    if a.max_jobs<1: p.error('max-jobs must be positive')
     if not 0.5<a.confidence<=1 or a.retries<0: p.error("invalid confidence or retries")
     if a.shots<1: p.error('shots must be positive')
-    if a.backend=='ibm' and not (a.allow_full_hardware or a.hardware_probe):
+    if a.backend=='ibm' and not (a.allow_full_hardware or a.hardware_probe or a.adder_probe):
         p.error('Full hardware search requires --allow-full-hardware; thousands of paid jobs may result. Use --hardware-probe first.')
     if not 1<=a.bits<=256 or not 0<=a.ppm<=1e6 or a.events<0 or a.limit<1 or a.start<0 or a.start+a.limit>2**64: p.error('invalid parameters')
     E=Engine(a.backend,a.ppm,a.events,a.device,a.shots,a.instance,a.confidence,a.retries)
+    E.add_width=a.add_width; E.max_jobs=a.max_jobs
+    if a.adder_probe:
+        # Test the same full-adder gates used by the hash, all eight inputs.
+        for x in (0,1):
+            for y in (0,1):
+                for c in (0,1):
+                    g=[('cx',1,3),('cx',2,3),('ccx',1,2,4),('ccx',0,3,4),('cx',0,3)]
+                    got=E.run({0:c,1:x,2:y},g,[3,4])
+                    expected=[(x+y+c)%2,(x+y+c)//2]
+                    print(f'adder {x}{y}{c}: {got} expected={expected}',flush=True)
+                    if got!=expected: raise RuntimeError('Adder probe failed')
+        return
     if a.hardware_probe:
         if a.backend!='ibm': p.error('probe requires --backend ibm')
         for kind in ('ch','maj'):

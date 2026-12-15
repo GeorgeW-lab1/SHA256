@@ -2,6 +2,13 @@
 Aer is default. --backend basis is a classical gate-logic diagnostic only.
 """
 import argparse, math, time
+from collections import Counter
+
+def decode(counts, width):
+    total=sum(counts.values())
+    ones=[sum(n for k,n in counts.items() if k[-1-i]=="1") for i in range(width)]
+    return [int(2*n>total) for n in ones], min(max(n,total-n)/total for n in ones)
+
 from contextlib import nullcontext
 MASK=(1<<32)-1
 K=[int(x,16) for x in '''428a2f98 71374491 b5c0fbcf e9b5dba5 3956c25b 59f111f1 923f82a4 ab1c5ed5 d807aa98 12835b01 243185be 550c7dc3 72be5d74 80deb1fe 9bdc06a7 c19bf174 e49b69c1 efbe4786 0fc19dc6 240ca1cc 2de92c6f 4a7484aa 5cb0a9dc 76f988da 983e5152 a831c66d b00327c8 bf597fc7 c6e00bf3 d5a79147 06ca6351 14292967 27b70a85 2e1b2138 4d2c6dfc 53380d13 650a7354 766a0abb 81c2c92e 92722c85 a2bfe8a1 a81a664b c24b8b70 c76c51a3 d192e819 d6990624 f40e3585 106aa070 19a4c116 1e376c08 2748774c 34b0bcb5 391c0cb3 4ed8aa4a 5b9cca4f 682e6ff3 748f82ee 78a5636f 84c87814 8cc70208 90befffa a4506ceb bef9a3f7 c67178f2'''.split()]
@@ -17,8 +24,8 @@ def mobius(fn):
     return {s for s,v in enumerate(a) if v}
 
 class Engine:
-    def __init__(self, backend, ppm, events, device=None, shots=1, instance=None):
-        self.backend=backend; self.calls=0; self.gates=0; self.shots=shots; self.session=None
+    def __init__(self, backend, ppm, events, device=None, shots=1, instance=None, confidence=0.65, retries=2):
+        self.confidence=confidence; self.retries=retries; self.backend=backend; self.calls=0; self.gates=0; self.shots=shots; self.session=None
         self.q=-math.expm1(events*math.log1p(-2*ppm/1e6))/2 if ppm<500000 else (0.5 if ppm==500000 and events else (1-(1-2*ppm/1e6)**events)/2)
         if backend=='aer':
             from qiskit import QuantumCircuit
@@ -56,12 +63,17 @@ class Engine:
         qc.measure(outputs,list(range(len(outputs))))
         if self.backend=='ibm':
             isa=self.pm.run(qc)
-            result=self.sampler.run([isa],shots=1 if probability else self.shots).result()[0]
-            counts=result.data.c.get_counts()
-            # Decode the most frequent measured output; no classical gate evaluation.
-            if not probability and self.shots>1 and max(counts.values())<=self.shots//2:
-                raise RuntimeError(f'No majority output at tile {self.calls}: {counts}')
-            return [int(v) for v in max(counts,key=counts.get)[::-1]]
+            counts=Counter()
+            for attempt in range(self.retries+1):
+                result=self.sampler.run([isa],shots=1 if probability else self.shots).result()[0]
+                counts.update(result.data.c.get_counts())
+                if probability:
+                    return [int(v) for v in next(iter(counts))[::-1]]
+                bits, confidence=decode(counts,len(outputs))
+                if confidence>=self.confidence:
+                    return bits
+                print(f'Tile {self.calls}: weakest bit {confidence:.3f}; shots={sum(counts.values())}',flush=True)
+            raise RuntimeError(f'Uncertain tile {self.calls}: weakest bit {confidence:.3f}; refusing to propagate uncertain result')
         s=self.sim.run(qc,shots=1,memory=True).result().get_memory()[0][::-1]
         return [int(v) for v in s]
     def logic(self, kind, *rows):
@@ -132,12 +144,15 @@ def main():
     p.add_argument('--device'); p.add_argument('--instance'); p.add_argument('--shots',type=int,default=101)
     p.add_argument('--allow-full-hardware',action='store_true')
     p.add_argument('--hardware-probe',action='store_true')
+    p.add_argument("--confidence",type=float,default=0.65)
+    p.add_argument("--retries",type=int,default=2)
     a=p.parse_args()
+    if not 0.5<a.confidence<=1 or a.retries<0: p.error("invalid confidence or retries")
     if a.shots<1: p.error('shots must be positive')
     if a.backend=='ibm' and not (a.allow_full_hardware or a.hardware_probe):
         p.error('Full hardware search requires --allow-full-hardware; thousands of paid jobs may result. Use --hardware-probe first.')
     if not 1<=a.bits<=256 or not 0<=a.ppm<=1e6 or a.events<0 or a.limit<1 or a.start<0 or a.start+a.limit>2**64: p.error('invalid parameters')
-    E=Engine(a.backend,a.ppm,a.events,a.device,a.shots,a.instance)
+    E=Engine(a.backend,a.ppm,a.events,a.device,a.shots,a.instance,a.confidence,a.retries)
     if a.hardware_probe:
         if a.backend!='ibm': p.error('probe requires --backend ibm')
         for kind in ('ch','maj'):

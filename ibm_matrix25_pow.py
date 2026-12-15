@@ -123,10 +123,15 @@ class Engine:
         return flag
 
 def word(x): return [(x>>i)&1 for i in range(32)]
-def hash_prefix(E,data,bits):
+def hash_prefix(E,data,bits,nonce_refs=None):
     if len(data)>55: raise ValueError('single block only')
     p=data+b'\x80'+bytes(55-len(data))+(len(data)*8).to_bytes(8,'big')
     W=[word(int.from_bytes(p[i:i+4],'big')) for i in range(0,64,4)]
+    if nonce_refs is not None:
+        for j in range(8):
+            pos=len(data)-8+j
+            for k in range(8):
+                W[pos//4][(3-pos%4)*8+k]=nonce_refs[(7-j)*8+k]
     A=E.add
     for i in range(16,64):
         W.append(A(A(A(W[i-16],E.sigma(W[i-15],(7,18),3)),W[i-7]),E.sigma(W[i-2],(17,19),10)))
@@ -147,6 +152,7 @@ class Dynamic(Engine):
         self.q=(1-(1-2*ppm/1e6)**events)/2
     def run(self, inputs, gates, outputs, probability=False):
         self.calls+=1
+        begin=len(self.qc.data)
         used=sorted(set(inputs)|set(outputs)|{r for g in gates for r in g[1:]})
         self.qc.reset(used)
         for i,v in inputs.items():
@@ -160,6 +166,11 @@ class Dynamic(Engine):
         reg=self.CR(len(outputs),f't{self.calls}')
         self.qc.add_register(reg)
         self.qc.measure(outputs,reg)
+        if getattr(self, 'draw_tile', None)==self.calls:
+            # Preserve the actual operations, including conditional reloads.
+            self.preview=self.qc.copy_empty_like()
+            for instruction in self.qc.data[begin:]:
+                self.preview.append(instruction.operation, instruction.qubits, instruction.clbits)
         return list(reg)
     def export(self, name, refs):
         reg=self.CR(len(refs),name); self.qc.add_register(reg)
@@ -172,61 +183,88 @@ class Dynamic(Engine):
             self.qc.measure(0,reg[i])
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--message',default='georgeW2026'); p.add_argument('--start',type=lambda x:int(x,0),default=599)
-    p.add_argument('--bits',type=int,default=8); p.add_argument('--shots',type=int,default=1)
+    import csv, random
+    p=argparse.ArgumentParser(description="25-qubit SHA256 random nonce batch, one IBM job")
+    p.add_argument('--message',default='georgeW2026')
+    p.add_argument('--batch', '--shots',dest='batch',type=int,default=1000000)
+    p.add_argument('--bits',type=int,default=8)
     p.add_argument('--add-width',type=int,choices=range(1,6),default=5)
-    p.add_argument('--ppm',type=float,default=0); p.add_argument('--events',type=int,default=250624)
-    p.add_argument('--device'); p.add_argument('--instance'); p.add_argument('--audit',action='store_true')
-    p.add_argument('--diagnostic',action='store_true')
+    p.add_argument('--device'); p.add_argument('--instance')
+    p.add_argument('--audit',action='store_true'); p.add_argument('--diagnostic',action='store_true')
     p.add_argument('--build-only',action='store_true'); p.add_argument('--submit',action='store_true')
+    p.add_argument('--output',default='nonce_results.csv'); p.add_argument('--all',action='store_true')
+    p.add_argument('--seed',type=int,default=599,help='diagnostic random seed only')
+    p.add_argument('--draw', action='store_true', help='Display an actual circuit tile and save its text diagram')
+    p.add_argument('--draw-full', action='store_true', help='Export the entire circuit as QPY (large)')
+    p.add_argument('--tile', type=int, default=4, help='Tile to display, numbered from 1')
     a=p.parse_args()
-    if not (0<=a.start<2**64 and 1<=a.bits<=256 and a.shots>0 and 0<=a.ppm<=1e6 and a.events>=0): p.error('invalid parameters')
-    print(f"difficulty={a.bits} leading zero bits | target: hash < 0x{2**(256-a.bits):064x} | nonce={a.start}",flush=True)
-    data=a.message.encode()+b'\0'+a.start.to_bytes(8,'big')
+    if a.tile < 1: p.error('--tile must be positive')
+    if a.diagnostic and (a.draw or a.draw_full): p.error('Drawing requires circuit construction; use --build-only instead of --diagnostic')
+    prefix=a.message.encode()+bytes(1)
+    if not (1<=a.bits<=256 and a.batch>0 and len(prefix)+8<=55): p.error('invalid difficulty, batch or message length')
+    target=1<<(256-a.bits)
+    print(f'batch={a.batch:,} difficulty={a.bits} target={target:064x}',flush=True)
+    def report(rows):
+        wins=verified=errors=count=0
+        with open(a.output,'w',newline='') as f:
+            w=csv.writer(f); w.writerow(['shot','nonce','hash','valid','audit_match'])
+            for i,n,h,v in rows:
+                count+=1; match=None
+                if a.audit:
+                    import hashlib
+                    expected=hashlib.sha256(prefix+n.to_bytes(8,'big')).hexdigest()
+                    match=(h==expected and v==int(int(expected,16)<target))
+                    errors+=not match; verified+=bool(match and v)
+                wins+=v
+                if a.all or v or match is False: w.writerow([i,n,h,v,match])
+                if v: print(f'nonce={n} hash={h} valid={v} audit={match}',flush=True)
+                if count%10000==0: print(f'processed={count:,} wins={wins:,}',flush=True)
+        print(f'completed={count:,} measured_wins={wins:,} verified_wins={verified:,} audit_errors={errors:,} output={a.output}')
     if a.diagnostic:
-        E=Engine('basis',0,a.events); E.add_width=a.add_width
-        digest=hash_prefix(E,data,256)
-        valid=E.target(digest,a.bits)
-        print("hash="+format(int("".join(map(str,digest)),2),"064x"))
-        print(f'nonce={a.start} valid={valid} tiles={E.calls} (classical gate diagnostic)')
-        if a.audit:
-            import hashlib
-            expected=int(int.from_bytes(hashlib.sha256(data).digest(),'big') < 2**(256-a.bits))
-            assert int("".join(map(str,digest)),2)==int.from_bytes(hashlib.sha256(data).digest(),"big")
-            assert valid==expected
-            print(f'expected validity={expected}; target audit: True')
-        return
-    E=Dynamic(a.add_width,a.ppm,a.events)
-    digest=hash_prefix(E,data,256); valid=E.target(digest,a.bits)
-    E.export("digest",list(reversed(digest)))
-    E.export('valid',[valid])
-    if a.ppm: E.export('parity',E.run({},[],[24],True))
+        rng=random.Random(a.seed)
+        def rows():
+            for i in range(a.batch):
+                n=rng.getrandbits(64); E=Engine('basis',0,0); E.add_width=a.add_width
+                d=hash_prefix(E,prefix+bytes(8),256,word(n&0xffffffff)+word(n>>32))
+                yield i,n,format(int(''.join(map(str,d)),2),'064x'),E.target(d,a.bits)
+        report(rows()); return
+    E=Dynamic(a.add_width,0,0)
+    E.draw_tile=a.tile if a.draw else None
+    refs=[]
+    for size in (25,25,14):
+        refs.extend(E.run({},[('h',i) for i in range(size)],list(range(size))))
+    digest=hash_prefix(E,prefix+bytes(8),256,refs)
+    valid=E.target(digest,a.bits)
+    E.export('nonce',refs); E.export('digest',list(reversed(digest))); E.export('valid',[valid])
     qc=E.qc
-    print(f'logical qubits={qc.num_qubits} classical bits={qc.num_clbits} tiles={E.calls} instructions={len(qc.data)}',flush=True)
+    print(f'qubits={qc.num_qubits} classical_bits={qc.num_clbits} tiles={E.calls} instructions={len(qc.data)}',flush=True)
+    print(f'planned tile executions={E.calls*a.batch:,}; raw classical result lower bound={qc.num_clbits*a.batch/8/1e9:.3f} GB',flush=True)
+    if a.draw:
+        if not hasattr(E,'preview'): p.error(f'--tile must be between 1 and {E.calls}')
+        diagram=str(E.preview.draw(output='text', fold=120, idle_wires=False))
+        print(f'\nActual circuit tile {a.tile}:\n{diagram}',flush=True)
+        with open('sha256_tile.txt','w',encoding='utf-8') as f: f.write(diagram+'\n')
+        try:
+            import matplotlib.pyplot as plt
+            fig=E.preview.draw(output='mpl',idle_wires=False,fold=30)
+            fig.savefig('sha256_tile.png',dpi=160,bbox_inches='tight')
+            print('Saved sha256_tile.png and sha256_tile.txt',flush=True)
+            plt.show()
+            plt.close(fig)
+        except ImportError as exc:
+            print(f'Graphical drawing unavailable: {exc}. Text diagram saved.',flush=True)
+    if a.draw_full:
+        from qiskit import qpy
+        with open('sha256_full.qpy','wb') as f: qpy.dump(qc,f)
+        print('Saved complete circuit to sha256_full.qpy',flush=True)
     if a.build_only or not a.submit: return
     from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2
     from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
     service=QiskitRuntimeService(**({'instance':a.instance} if a.instance else {}))
     backend=service.backend(a.device) if a.device else service.least_busy(operational=True,simulator=False,min_num_qubits=25)
-    print('Transpiling for',backend.name,flush=True)
     isa=generate_preset_pass_manager(backend=backend,optimization_level=1).run(qc)
-    sampler=SamplerV2(mode=backend)
-    # Exactly one submission; no retries or classical fallback.
-    job=sampler.run([isa],shots=a.shots)
+    job=SamplerV2(mode=backend).run([isa],shots=a.batch)
     print('Job ID:',job.job_id(),flush=True)
     r=job.result()[0].data
-    expected=None
-    expected_hash=None
-    if a.audit:
-        import hashlib
-        expected=int(int.from_bytes(hashlib.sha256(data).digest(),'big') < 2**(256-a.bits))
-        expected_hash=hashlib.sha256(data).hexdigest()
-    for i,(v,h) in enumerate(zip(r.valid.get_bitstrings(),r.digest.get_bitstrings())):
-        measured_hash=format(int(h,2),"064x")
-        print(f"hash={measured_hash}")
-        if expected_hash is not None: print(f"audit_hash={expected_hash} hash_match={measured_hash==expected_hash}")
-        print(f'shot={i} nonce={a.start} bits={a.bits} valid={v}')
-        if expected is not None: print(f'expected validity={expected}; target audit: {int(v)==expected}')
-    if a.ppm: print('parity counts:',r.parity.get_counts())
+    report((i,int(n,2),format(int(h,2),'064x'),int(v,2)) for i,(n,h,v) in enumerate(zip(r.nonce.get_bitstrings(),r.digest.get_bitstrings(),r.valid.get_bitstrings())))
 if __name__=='__main__': main()

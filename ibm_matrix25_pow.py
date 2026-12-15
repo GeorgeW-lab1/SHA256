@@ -152,7 +152,6 @@ class Dynamic(Engine):
         self.q=(1-(1-2*ppm/1e6)**events)/2
     def run(self, inputs, gates, outputs, probability=False):
         self.calls+=1
-        begin=len(self.qc.data)
         used=sorted(set(inputs)|set(outputs)|{r for g in gates for r in g[1:]})
         self.qc.reset(used)
         for i,v in inputs.items():
@@ -166,11 +165,6 @@ class Dynamic(Engine):
         reg=self.CR(len(outputs),f't{self.calls}')
         self.qc.add_register(reg)
         self.qc.measure(outputs,reg)
-        if getattr(self, 'draw_tile', None)==self.calls:
-            # Preserve the actual operations, including conditional reloads.
-            self.preview=self.qc.copy_empty_like()
-            for instruction in self.qc.data[begin:]:
-                self.preview.append(instruction.operation, instruction.qubits, instruction.clbits)
         return list(reg)
     def export(self, name, refs):
         reg=self.CR(len(refs),name); self.qc.add_register(reg)
@@ -194,12 +188,7 @@ def main():
     p.add_argument('--build-only',action='store_true'); p.add_argument('--submit',action='store_true')
     p.add_argument('--output',default='nonce_results.csv'); p.add_argument('--all',action='store_true')
     p.add_argument('--seed',type=int,default=599,help='diagnostic random seed only')
-    p.add_argument('--draw', action='store_true', help='Display an actual circuit tile and save its text diagram')
-    p.add_argument('--draw-full', action='store_true', help='Export the entire circuit as QPY (large)')
-    p.add_argument('--tile', type=int, default=4, help='Tile to display, numbered from 1')
     a=p.parse_args()
-    if a.tile < 1: p.error('--tile must be positive')
-    if a.diagnostic and (a.draw or a.draw_full): p.error('Drawing requires circuit construction; use --build-only instead of --diagnostic')
     prefix=a.message.encode()+bytes(1)
     if not (1<=a.bits<=256 and a.batch>0 and len(prefix)+8<=55): p.error('invalid difficulty, batch or message length')
     target=1<<(256-a.bits)
@@ -229,7 +218,6 @@ def main():
                 yield i,n,format(int(''.join(map(str,d)),2),'064x'),E.target(d,a.bits)
         report(rows()); return
     E=Dynamic(a.add_width,0,0)
-    E.draw_tile=a.tile if a.draw else None
     refs=[]
     for size in (25,25,14):
         refs.extend(E.run({},[('h',i) for i in range(size)],list(range(size))))
@@ -239,24 +227,6 @@ def main():
     qc=E.qc
     print(f'qubits={qc.num_qubits} classical_bits={qc.num_clbits} tiles={E.calls} instructions={len(qc.data)}',flush=True)
     print(f'planned tile executions={E.calls*a.batch:,}; raw classical result lower bound={qc.num_clbits*a.batch/8/1e9:.3f} GB',flush=True)
-    if a.draw:
-        if not hasattr(E,'preview'): p.error(f'--tile must be between 1 and {E.calls}')
-        diagram=str(E.preview.draw(output='text', fold=120, idle_wires=False))
-        print(f'\nActual circuit tile {a.tile}:\n{diagram}',flush=True)
-        with open('sha256_tile.txt','w',encoding='utf-8') as f: f.write(diagram+'\n')
-        try:
-            import matplotlib.pyplot as plt
-            fig=E.preview.draw(output='mpl',idle_wires=False,fold=30)
-            fig.savefig('sha256_tile.png',dpi=160,bbox_inches='tight')
-            print('Saved sha256_tile.png and sha256_tile.txt',flush=True)
-            plt.show()
-            plt.close(fig)
-        except ImportError as exc:
-            print(f'Graphical drawing unavailable: {exc}. Text diagram saved.',flush=True)
-    if a.draw_full:
-        from qiskit import qpy
-        with open('sha256_full.qpy','wb') as f: qpy.dump(qc,f)
-        print('Saved complete circuit to sha256_full.qpy',flush=True)
     if a.build_only or not a.submit: return
     from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2
     from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
